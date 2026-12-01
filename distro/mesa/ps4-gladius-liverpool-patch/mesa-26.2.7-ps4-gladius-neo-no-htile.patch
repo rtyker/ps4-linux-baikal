@@ -1,0 +1,28 @@
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -2697,7 +2697,12 @@
+ 
+    pdev->force_64_byte_sampled_image = !pdev->use_fmask && instance->drirc.debug.force_64_byte_sampled_image;
+ 
+-   pdev->use_hiz = !(instance->debug_flags & RADV_DEBUG_NO_HIZ);
++   /* PS4 Pro (Gladius) in Neo mode (4 SE): the DB addresses HTILE differently from the layout
++    * computed here (blocks of the depth buffer lose their HiZ/compression state on targets
++    * >= 1536 px wide and across render passes), so depth testing goes wrong. Disable HTILE there.
++    */
++   pdev->use_hiz = !(instance->debug_flags & RADV_DEBUG_NO_HIZ) &&
++                   !(pdev->info.family == CHIP_GLADIUS && pdev->info.max_se == 4);
+ 
+    if (pdev->info.gfx_level == GFX12) {
+       const char *gfx12_hiz_wa_str = instance->drirc.performance.gfx12_hiz_wa;
+--- a/src/gallium/drivers/radeonsi/si_texture.c
++++ b/src/gallium/drivers/radeonsi/si_texture.c
+@@ -249,7 +249,9 @@
+       if (!is_flushed_depth && is_depth) {
+          flags |= RADEON_SURF_ZBUFFER;
+ 
++         /* No HTILE on Gladius in Neo mode (4 SE): the DB addresses it differently (see RADV). */
+          if ((sscreen->debug_flags & DBG(NO_HYPERZ)) ||
++             (sscreen->info.family == CHIP_GLADIUS && sscreen->info.max_se == 4) ||
+              (ptex->bind & PIPE_BIND_SHARED) || is_imported) {
+             flags |= RADEON_SURF_NO_HTILE;
+          } else if (tc_compatible_htile &&

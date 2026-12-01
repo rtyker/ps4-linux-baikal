@@ -1,0 +1,13 @@
+# Standalone emulators shipped as upstream AppImages (not in the Arch repos).
+# install-emulators.sh downloads each asset from the GitHub release and checks it against the
+# sha256 digest GitHub publishes for that asset. No games/ROMs/BIOS are shipped.
+#
+# id|github repo|release tag|asset name|icon|menu name|comment
+# PCSX2: pinned to the latest stable release. Needs SSE4.1 (Jaguar has SSE4.2/AVX, no AVX2).
+pcsx2|PCSX2/pcsx2|v2.8.2|pcsx2-v2.8.2-linux-appimage-x64-Qt.AppImage|pcsx2|PCSX2|PlayStation 2 emulator
+# DuckStation: upstream only publishes Linux AppImages under the rolling "latest" tag; the digest
+# check still applies, and VERSIONS.txt records the sha256 that was installed.
+duckstation|stenzek/duckstation|latest|DuckStation-x64.AppImage|duckstation|DuckStation|PlayStation 1 emulator
+# Project64 is Windows-only. RMG (Rosalie's Mupen GUI) is the native Linux N64 emulator with a
+# Project64-style interface (mupen64plus core).
+rmg|Rosalie241/RMG|v0.9.1|RMG-Portable-Linux64-v0.9.1.AppImage|rmg|RMG (Nintendo 64)|Nintendo 64 emulator (Project64-style, mupen64plus)

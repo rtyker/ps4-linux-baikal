@@ -1,0 +1,161 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/cik.c b/drivers/gpu/drm/amd/amdgpu/cik.c
+--- a/drivers/gpu/drm/amd/amdgpu/cik.c
++++ b/drivers/gpu/drm/amd/amdgpu/cik.c
+@@ -1076,7 +1076,6 @@
+ 	/* Power Management + extras */
+ 	0x1401, 0x00002000, 0x00002000, /* GARLIC_FLUSH_CNTL */
+ 	0x3114, 0xffffffff, 0x00000032, /* mmRLC_MAX_PG_CU */ //maybe 0x00000024
+-	0x2240, 0xffffffff, 0x0c020001, /* mmCC_GC_PRIM_CONFIG */
+ 	0x219f, 0xffffffff, 0x00008000, /* mmCP_BUSY_STAT */
+ 	0x2088, 0xffffffff, 0x00000000, /* mmCP_CPF_BUSY_STAT */
+ 	0x2089, 0xffffffff, 0x00000000, /* mmCP_CPF_STALLED_STAT1 */
+@@ -1084,7 +1083,11 @@
+ 	0x25c1, 0xffffffff, 0x00000000, /* mmGDS_CNTL_STATUS */
+ 	0x25c3, 0xffffffff, 0x00000000, /* mmGDS_PROTECTION_FAULT */
+ 	0x2002, 0xffffffff, 0x00000000, /* mmGRBM_STATUS2 */
+-	0x2003, 0xffffffff, 0x00000010, /* mmGRBM_PWR_CNTL */
++	/*
++	 * mmGRBM_PWR_CNTL (0x2003) is NOT written: 0x10 (RSP_TYPE = 1) makes the
++	 * whole GFX config unreadable/unwritable (neoC16, triple 96); in Neo mode
++	 * nothing brings it back. The Orbis leaves it at 0 and never writes it.
++	 */
+ 	0x2004, 0xffffffff, 0x00000000, /* mmGRBM_STATUS */
+ 	0x2005, 0xffffffff, 0x00000000, /* mmGRBM_STATUS_SE0 */
+ 	0x2006, 0xffffffff, 0x00000000, /* mmGRBM_STATUS_SE1 */
+@@ -1229,13 +1232,42 @@
+ 						 liverpool_golden_spm_registers,
+ 						 ARRAY_SIZE(liverpool_golden_spm_registers));
+ 		break;
+-	case CHIP_GLADIUS:
++	case CHIP_GLADIUS: {
++		/* GC_NEO_MODE (0x203e) bit 1 set means base mode (2 SE); clear means Neo (4 SE). */
++		bool neo = !(RREG32(0x203e) & 0x2);
++		unsigned int t;
++
+ 		amdgpu_device_program_register_sequence(adev,
+ 						 gladius_mgcg_cgcg_init,
+ 						 ARRAY_SIZE(gladius_mgcg_cgcg_init));
+-		amdgpu_device_program_register_sequence(adev,
+-						 gladius_golden_registers,
+-						 ARRAY_SIZE(gladius_golden_registers));
++		/*
++		 * CC_GC_PRIM_CONFIG marks VGT/PA 2-3 and IA 1 inactive, which is
++		 * right only in base mode (2 SE). In Neo mode (4 SE) the Orbis
++		 * leaves it 0; once written it no longer accepts writes, and with
++		 * 0x0c020001 the WD hangs on the first context register burst of
++		 * the clear state, so the gfx IB test times out.
++		 */
++		if (!neo)
++			WREG32(mmCC_GC_PRIM_CONFIG, 0x0c020001);
++		for (t = 0; t < ARRAY_SIZE(gladius_golden_registers); t += 3) {
++			/*
++			 * The golden value 0xff000000 turns off TCC 8-15. In Neo mode the
++			 * Orbis leaves both registers 0 (all 16 TCCs on); with 8-15 off the
++			 * CP hangs on the first CP DMA of a user IB (neoC54).
++			 */
++			if (neo &&
++			    (gladius_golden_registers[t] == mmCGTS_TCC_DISABLE ||
++			     gladius_golden_registers[t] == mmCGTS_USER_TCC_DISABLE))
++				continue;
++			amdgpu_device_program_register_sequence(adev,
++							 &gladius_golden_registers[t], 3);
++		}
++		/*
++		 * The Orbis leaves VM_CONTEXTS_DISABLE = 0x3ffe (VM contexts 1-13
++		 * off): user IBs on disabled contexts take a CPF range fault
++		 * although the page tables are valid (neoC24-neoC28). Enable all.
++		 */
++		WREG32(mmVM_CONTEXTS_DISABLE, 0);
+ 		amdgpu_device_program_register_sequence(adev,
+ 						 gladius_golden_common_registers,
+ 						 ARRAY_SIZE(gladius_golden_common_registers));
+@@ -1243,6 +1275,7 @@
+ 						 gladius_golden_spm_registers,
+ 						 ARRAY_SIZE(gladius_golden_spm_registers));
+ 		break;
++	}
+ 	default:
+ 		break;
+ 	}
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
+@@ -2482,6 +2482,39 @@
+ 	adev->gfx.config.double_offchip_lds_buf = 1;
+ }
+ 
++/*
++ * Gladius (PS4 Pro) "Neo" mode: 4 shader engines instead of the 2 of the
++ * PS4-compatible base mode. The mode is switched by the Orbis before kexec
++ * (/dev/gbase set_neomode(1) + set_cu_num(36)); Linux only inherits it.
++ * Bit 1 of this register is set in base mode and clear in Neo mode
++ * (Orbis set_neomode at 0xffffffffdc80af80 picks 18/36 CUs from it).
++ */
++#define GLADIUS_mmGC_NEO_MODE		0x203e
++#define GLADIUS_GC_NEO_MODE_BASE	0x2
++
++/*
++ * Registers whose golden value differs between the 4-SE and 2-SE tables of
++ * the Orbis kernel (kmem_dump_1252.bin); 4-SE values written here.
++ * Called with GRBM_GFX_INDEX in broadcast mode.
++ */
++static void gfx_v7_0_gladius_neo_init(struct amdgpu_device *adev)
++{
++	u32 mode = RREG32(GLADIUS_mmGC_NEO_MODE);
++
++	if (mode & GLADIUS_GC_NEO_MODE_BASE) {
++		dev_info(adev->dev, "gladius: base mode (0x203e=0x%08x)\n", mode);
++		return;
++	}
++
++	dev_info(adev->dev, "gladius: neo mode (0x203e=0x%08x), 4-SE golden values\n", mode);
++	WREG32(mmCC_GC_PRIM_CONFIG, 0x00000000);	/* 2SE: 0x0c000001 */
++	WREG32(mmVGT_VS_MAX_WAVE_ID, 1599);		/* 2SE: 799 */
++	WREG32(mmGDS_COMPUTE_MAX_WAVE_ID, 1599);	/* 2SE: 799 */
++	WREG32(mmTCP_CHAN_STEER_LO, 0x6e4c2a08);	/* 2SE: 0xfedcba98 */
++	WREG32(mmTCP_CHAN_STEER_HI, 0xf7d5b391);	/* 2SE: not written */
++	WREG32(mmTCP_ADDR_CONFIG, 15);			/* 2SE: 7 */
++}
++
+ /**
+  * gfx_v7_0_constants_init - setup the 3D engine
+  *
+@@ -2617,6 +2650,9 @@
+ 	tmp = REG_SET_FIELD(tmp, SPI_ARB_PRIORITY, PIPE_ORDER_TS3, 2);
+ 	WREG32(mmSPI_ARB_PRIORITY, tmp);
+ 
++	if (adev->asic_type == CHIP_GLADIUS)
++		gfx_v7_0_gladius_neo_init(adev);
++
+ 	mutex_unlock(&adev->grbm_idx_mutex);
+ 
+ 	udelay(50);
+@@ -4884,7 +4920,12 @@
+ 	case CHIP_GLADIUS:
+ 		adev->gfx.config.max_shader_engines = 4; // Verified
+ 		adev->gfx.config.max_tile_pipes = 8; // Verified
+-		adev->gfx.config.max_cu_per_sh = 9; // Probably OK
++		/*
++		 * 10 CUs per SH (CU 0-9); one is fused off per SE
++		 * (CC_GC_SHADER_ARRAY_CONFIG=0xfc100001: CU4), 9 active.
++		 * With 9 the bitmask cut CU9 off: 32 CUs in Neo, 16 in base.
++		 */
++		adev->gfx.config.max_cu_per_sh = 10;
+ 		adev->gfx.config.max_sh_per_se = 1; // Verified
+ 		adev->gfx.config.max_backends_per_se = 2; // Probably OK?
+ 		adev->gfx.config.max_texture_channel_caches = 8; // ??
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+@@ -5716,6 +5716,11 @@
+ 		case CHIP_KAVERI:
+ 		case CHIP_KABINI:
+ 		case CHIP_MULLINS:
++		/*
++		 * PS4 Pro APU: GPU recovery was never validated in Neo mode;
++		 * keep it off by default, like the other CIK APUs.
++		 */
++		case CHIP_GLADIUS:
+ #endif
+ 		case CHIP_CARRIZO:
+ 		case CHIP_STONEY:

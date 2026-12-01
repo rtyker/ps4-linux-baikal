@@ -1,0 +1,53 @@
+# ============================================================
+#  dunst 1.13 — rice "Nord Dark"
+# ============================================================
+
+[global]
+    font = JetBrainsMono NFM 10
+    width = 340
+    height = (0, 120)
+    offset = (20, 30)
+    origin = top-right
+    monitor = 0
+    follow = none
+    notification_limit = 15
+
+    transparency = 8
+    corner_radius = 10
+    frame_width = 2
+    frame_color = "#88c0d0"
+    separator_height = 2
+    separator_color = frame
+    padding = 10
+    horizontal_padding = 12
+    line_height = 0
+    word_wrap = yes
+    alignment = left
+
+    show_age_threshold = 60
+    ignore_newline = no
+    stack_duplicates = true
+    hide_duplicate_count = false
+    icon_position = left
+    max_icon_size = 32
+
+    background = "#2e3440"
+    foreground = "#eceff4"
+
+[urgency_low]
+    background = "#3b4252"
+    foreground = "#d8dee9"
+    frame_color = "#5e81ac"
+    timeout = 5
+
+[urgency_normal]
+    background = "#2e3440"
+    foreground = "#eceff4"
+    frame_color = "#88c0d0"
+    timeout = 7
+
+[urgency_critical]
+    background = "#4c566a"
+    foreground = "#fce094"
+    frame_color = "#bf616a"
+    timeout = 0

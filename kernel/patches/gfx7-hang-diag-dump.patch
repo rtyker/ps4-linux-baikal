@@ -1,0 +1,232 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
+index 0a31146cc..387a3a54d 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
+@@ -5118,11 +5118,15 @@ static int gfx_v7_0_sw_init(struct amdgpu_ip_block *ip_block)
+ 	return r;
+ }
+ 
++static void gfx_v7_0_diag_free(void);
++
+ static int gfx_v7_0_sw_fini(struct amdgpu_ip_block *ip_block)
+ {
+ 	struct amdgpu_device *adev = ip_block->adev;
+ 	int i;
+ 
++	gfx_v7_0_diag_free();
++
+ 	for (i = 0; i < adev->gfx.num_gfx_rings; i++)
+ 		amdgpu_ring_fini(&adev->gfx.gfx_ring[i]);
+ 	for (i = 0; i < adev->gfx.num_compute_rings; i++)
+@@ -5599,6 +5603,202 @@ static void gfx_v7_0_emit_mem_sync_compute(struct amdgpu_ring *ring)
+ 	amdgpu_ring_write(ring, 0x0000000A);	/* poll interval */
+ }
+ 
++/*
++ * Hang diagnostics: CP/GRBM state and a dump of every valid wave, captured
++ * from amdgpu_job_timedout() (dump_ip_state) BEFORE any soft recovery kills
++ * the waves. Also logged to dmesg, so it survives even if the devcoredump
++ * is discarded because an older one has not been read yet.
++ * Single GPU per system assumed (PS4), hence one static buffer.
++ */
++#define GFX7_DIAG_MAX_WAVES	512
++#define GFX7_DIAG_WAVE_FIELDS	20	/* see gfx_v7_0_read_wave_data() */
++
++struct gfx7_diag_wave {
++	u8 se, sh, cu, simd, wave;
++	u32 d[GFX7_DIAG_WAVE_FIELDS];
++};
++
++#define GFX7_DIAG_REG(r) { #r, mm##r }
++static const struct {
++	const char *name;
++	u32 reg;
++} gfx7_diag_regs[] = {
++	GFX7_DIAG_REG(GRBM_STATUS),
++	GFX7_DIAG_REG(GRBM_STATUS2),
++	GFX7_DIAG_REG(GRBM_STATUS_SE0),
++	GFX7_DIAG_REG(GRBM_STATUS_SE1),
++	GFX7_DIAG_REG(GRBM_STATUS_SE2),
++	GFX7_DIAG_REG(GRBM_STATUS_SE3),
++	GFX7_DIAG_REG(SRBM_STATUS),
++	GFX7_DIAG_REG(SRBM_STATUS2),
++	GFX7_DIAG_REG(CP_STAT),
++	GFX7_DIAG_REG(CP_STALLED_STAT1),
++	GFX7_DIAG_REG(CP_STALLED_STAT2),
++	GFX7_DIAG_REG(CP_STALLED_STAT3),
++	GFX7_DIAG_REG(CP_CPF_STATUS),
++	GFX7_DIAG_REG(CP_CPF_BUSY_STAT),
++	GFX7_DIAG_REG(CP_CPF_STALLED_STAT1),
++	GFX7_DIAG_REG(CP_CPC_STATUS),
++	GFX7_DIAG_REG(CP_CPC_BUSY_STAT),
++	GFX7_DIAG_REG(CP_CPC_STALLED_STAT1),
++	GFX7_DIAG_REG(CP_RB0_RPTR),
++	GFX7_DIAG_REG(CP_RB0_WPTR),
++	GFX7_DIAG_REG(CP_IB1_BASE_LO),
++	GFX7_DIAG_REG(CP_IB1_BASE_HI),
++	GFX7_DIAG_REG(CP_IB1_BUFSZ),
++	GFX7_DIAG_REG(CP_IB1_OFFSET),
++	GFX7_DIAG_REG(CP_IB2_BASE_LO),
++	GFX7_DIAG_REG(CP_IB2_BASE_HI),
++	GFX7_DIAG_REG(CP_IB2_BUFSZ),
++	GFX7_DIAG_REG(CP_IB2_OFFSET),
++	GFX7_DIAG_REG(VGT_CNTL_STATUS),
++	GFX7_DIAG_REG(VM_CONTEXT1_PROTECTION_FAULT_ADDR),
++	GFX7_DIAG_REG(VM_CONTEXT1_PROTECTION_FAULT_STATUS),
++	/* chip configuration the kernel programs (verify against the Orbis) */
++	GFX7_DIAG_REG(GB_ADDR_CONFIG),
++	GFX7_DIAG_REG(PA_SC_RASTER_CONFIG),
++	GFX7_DIAG_REG(PA_SC_RASTER_CONFIG_1),
++	GFX7_DIAG_REG(CC_GC_SHADER_ARRAY_CONFIG),
++	GFX7_DIAG_REG(GC_USER_SHADER_ARRAY_CONFIG),
++};
++
++struct gfx7_diag_state {
++	bool captured;
++	struct timespec64 time;
++	u32 regs[ARRAY_SIZE(gfx7_diag_regs)];
++	unsigned int num_waves;
++	unsigned int waves_valid;	/* found; may exceed stored */
++	bool grbm_busy;			/* could not take grbm_idx_mutex */
++	struct gfx7_diag_wave waves[GFX7_DIAG_MAX_WAVES];
++};
++
++static struct gfx7_diag_state *gfx7_diag;
++
++static void gfx_v7_0_diag_free(void)
++{
++	kvfree(gfx7_diag);
++	gfx7_diag = NULL;
++}
++
++static void gfx_v7_0_ip_dump(struct amdgpu_ip_block *ip_block)
++{
++	struct amdgpu_device *adev = ip_block->adev;
++	struct gfx7_diag_state *st;
++	unsigned int se, sh, cu, simd, wave, i;
++
++	if (!gfx7_diag)
++		gfx7_diag = kvzalloc(sizeof(*gfx7_diag), GFP_KERNEL);
++	st = gfx7_diag;
++	if (!st)
++		return;
++
++	memset(st, 0, sizeof(*st));
++	ktime_get_ts64(&st->time);
++
++	for (i = 0; i < ARRAY_SIZE(gfx7_diag_regs); i++)
++		st->regs[i] = RREG32(gfx7_diag_regs[i].reg);
++
++	if (!mutex_trylock(&adev->grbm_idx_mutex)) {
++		st->grbm_busy = true;
++		st->captured = true;
++		return;
++	}
++
++	for (se = 0; se < adev->gfx.config.max_shader_engines; se++) {
++	for (sh = 0; sh < adev->gfx.config.max_sh_per_se; sh++) {
++		u32 mask = adev->gfx.cu_info.bitmap[0][se][sh];
++
++		for (cu = 0; cu < adev->gfx.config.max_cu_per_sh; cu++) {
++			if (mask && !(mask & BIT(cu)))
++				continue; /* CU fused off */
++
++			amdgpu_gfx_select_se_sh(adev, se, sh, cu, 0);
++
++			for (simd = 0; simd < adev->gfx.cu_info.simd_per_cu; simd++) {
++			for (wave = 0; wave < adev->gfx.cu_info.max_waves_per_simd; wave++) {
++				struct gfx7_diag_wave *w;
++				u32 tmp[GFX7_DIAG_WAVE_FIELDS + 4];
++				int n = 0;
++				u32 status = wave_read_ind(adev, simd, wave, ixSQ_WAVE_STATUS);
++
++				if (status == 0xffffffff ||
++				    !(status & SQ_WAVE_STATUS__VALID_MASK))
++					continue;
++
++				st->waves_valid++;
++				if (st->num_waves >= GFX7_DIAG_MAX_WAVES)
++					continue;
++
++				gfx_v7_0_read_wave_data(adev, 0, simd, wave, tmp, &n);
++				w = &st->waves[st->num_waves++];
++				w->se = se;
++				w->sh = sh;
++				w->cu = cu;
++				w->simd = simd;
++				w->wave = wave;
++				memcpy(w->d, tmp, min_t(size_t, n, GFX7_DIAG_WAVE_FIELDS) * sizeof(u32));
++			}
++			}
++		}
++	}
++	}
++	amdgpu_gfx_select_se_sh(adev, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0);
++	mutex_unlock(&adev->grbm_idx_mutex);
++	st->captured = true;
++
++	dev_err(adev->dev, "gfx7 diag: GRBM_STATUS=0x%08x CP_STAT=0x%08x IB1=0x%08x%08x bufsz=0x%x IB2=0x%08x%08x valid_waves=%u\n",
++		st->regs[0], st->regs[8], st->regs[21], st->regs[20], st->regs[22],
++		st->regs[25], st->regs[24], st->waves_valid);
++	for (i = 0; i < st->num_waves; i++) {
++		struct gfx7_diag_wave *w = &st->waves[i];
++
++		dev_err(adev->dev,
++			"gfx7 diag: wave se%u sh%u cu%u simd%u w%u status=0x%08x pc=0x%08x%08x hwid=0x%08x inst=0x%08x:%08x exec=0x%08x%08x trapsts=0x%08x\n",
++			w->se, w->sh, w->cu, w->simd, w->wave, w->d[1],
++			w->d[3], w->d[2], w->d[6], w->d[7], w->d[8],
++			w->d[5], w->d[4], w->d[11]);
++	}
++}
++
++static void gfx_v7_0_ip_print(struct amdgpu_ip_block *ip_block, struct drm_printer *p)
++{
++	struct gfx7_diag_state *st = gfx7_diag;
++	unsigned int i;
++
++	if (!st || !st->captured) {
++		drm_printf(p, "gfx7 diag: not captured\n");
++		return;
++	}
++
++	drm_printf(p, "gfx7 diag captured at: %ptSp\n", &st->time);
++	for (i = 0; i < ARRAY_SIZE(gfx7_diag_regs); i++)
++		drm_printf(p, "%s [0x%04x]: 0x%08x\n", gfx7_diag_regs[i].name,
++			   gfx7_diag_regs[i].reg, st->regs[i]);
++
++	if (st->grbm_busy) {
++		drm_printf(p, "waves: NOT captured (grbm_idx_mutex busy)\n");
++		return;
++	}
++	drm_printf(p, "waves: %u valid, %u stored%s\n", st->waves_valid, st->num_waves,
++		   st->waves_valid > st->num_waves ? " (TRUNCATED)" : "");
++	for (i = 0; i < st->num_waves; i++) {
++		struct gfx7_diag_wave *w = &st->waves[i];
++		u32 s = w->d[1];
++
++		drm_printf(p, "wave se%u sh%u cu%u simd%u w%u: status=0x%08x%s%s%s%s pc=0x%08x%08x\n",
++			   w->se, w->sh, w->cu, w->simd, w->wave, s,
++			   (s & SQ_WAVE_STATUS__HALT_MASK) ? " HALT" : "",
++			   (s & SQ_WAVE_STATUS__IN_BARRIER_MASK) ? " IN_BARRIER" : "",
++			   (s & SQ_WAVE_STATUS__EXECZ_MASK) ? " EXECZ" : "",
++			   (s & SQ_WAVE_STATUS__EXPORT_RDY_MASK) ? " EXPORT_RDY" : "",
++			   w->d[3], w->d[2]);
++		drm_printf(p, "    exec=0x%08x%08x hw_id=0x%08x inst_dw0=0x%08x inst_dw1=0x%08x\n",
++			   w->d[5], w->d[4], w->d[6], w->d[7], w->d[8]);
++		drm_printf(p, "    gpr_alloc=0x%08x lds_alloc=0x%08x trapsts=0x%08x ib_sts=0x%08x ib_dbg0=0x%08x m0=0x%08x mode=0x%08x\n",
++			   w->d[9], w->d[10], w->d[11], w->d[12], w->d[17], w->d[18], w->d[19]);
++	}
++}
++
+ static const struct amd_ip_funcs gfx_v7_0_ip_funcs = {
+ 	.name = "gfx_v7_0",
+ 	.early_init = gfx_v7_0_early_init,
+@@ -5614,6 +5814,8 @@ static const struct amd_ip_funcs gfx_v7_0_ip_funcs = {
+ 	.soft_reset = gfx_v7_0_soft_reset,
+ 	.set_clockgating_state = gfx_v7_0_set_clockgating_state,
+ 	.set_powergating_state = gfx_v7_0_set_powergating_state,
++	.dump_ip_state = gfx_v7_0_ip_dump,
++	.print_ip_state = gfx_v7_0_ip_print,
+ };
+ 
+ static const struct amdgpu_ring_funcs gfx_v7_0_ring_funcs_gfx = {

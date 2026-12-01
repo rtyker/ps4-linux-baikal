@@ -1,0 +1,17 @@
+#!/bin/sh
+# Menu de energia com rofi (tema Nord)
+OPCOES="Desligar
+Reiniciar
+Suspender
+Bloquear
+Cancelar"
+
+ESCOLHA=$(printf '%s\n' "$OPCOES" | rofi -dmenu -p "Sair" -theme nord)
+
+case "$ESCOLHA" in
+    Desligar)  systemctl poweroff ;;
+    Reiniciar) systemctl reboot ;;
+    Suspender) systemctl suspend ;;
+    Bloquear)  loginctl lock-session ;;
+    *)         exit 0 ;;
+esac

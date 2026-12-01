@@ -1,0 +1,34 @@
+version: '3.8'
+
+services:
+  mesa-build:
+    build:
+      context: ..
+      dockerfile: mesa/Dockerfile
+    image: mesa-ps4-build:latest
+    volumes:
+      # Raiz do repositório (o ENTRYPOINT é /repo/distro/mesa/01-build-mesa.sh). Era "../" = distro/, e o
+      # container falhava com "stat /repo/distro/mesa/01-build-mesa.sh: no such file" (corrigido 2026-11-26).
+      - ../../:/repo
+      # Área de build e cache (persistente entre runs)
+      - /mnt/hdauxiliar/temp:/mnt/hdauxiliar/temp
+    # Variáveis de ambiente opcionais
+    environment:
+      - MESA_VERSION=${MESA_VERSION:-}
+    # Roda como root (necessário para meson install --destdir)
+    privileged: false
+    # Remove container após execução
+    # restart: "no" (default)
+
+# Uso (o build de 2026-11-26 usou o equivalente:
+#   docker run --rm -v <repo>:/repo -v /mnt/hdauxiliar/temp:/mnt/hdauxiliar/temp -e MESA_VERSION=26.2.7 mesa-ps4-build:latest):
+#   cd distro/mesa
+#   MESA_VERSION=26.2.7 docker compose run --rm mesa-build
+#   docker-compose up --build
+#   # ou com versão específica:
+#   MESA_VERSION=26.1.5 docker-compose up --build
+#
+# Artefatos gerados em:
+#   distro/mesa/build_artifacts/
+#   distro/mesa/mesa-*-ps4-gladius-liverpool.tar.xz
+#   distro/mesa/mesa-ps4-gladius-liverpool-latest.tar.xz

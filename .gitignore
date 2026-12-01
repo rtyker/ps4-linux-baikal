@@ -1,0 +1,57 @@
+# PS4 Linux — Baikal
+# Allowlist at the top level: only the kernel, the distro and the README are versioned. Everything else in the
+# working copy (local notes, tool settings, research material, keys, build areas) stays out of git.
+/*
+!/.gitignore
+!/README.md
+!/kernel/
+!/distro/
+
+# --- Anywhere ---
+*.log
+*.tmp
+*.bak
+*.bak-*
+*.swp
+*.swo
+__pycache__/
+.DS_Store
+.env
+*.env
+*.tar
+*.tar.xz
+*.tar.gz
+*.tar.zst
+*.zip
+
+# --- kernel/ ---
+kernel/kernel_build_7.0/
+kernel/.ccache/
+kernel/.thinlto-cache/
+kernel/snapshots/
+kernel/extra_firmware/
+kernel/keys/
+kernel/drivers_mts/build/
+# Diagnostic patches that the build does not apply
+kernel/patches/arquivo-gladius-diag/
+kernel/patches/gfx7-sh-mem-pm4.patch
+kernel/patches/sky2-fake-chipid.patch
+
+# --- distro/ ---
+# Per-tag boot artifacts and promoted releases are build output
+distro/boot_referencia/
+distro/RELEASE/*
+!distro/RELEASE/README.md
+distro/arch_minimal_v2-7.0.tar
+distro/systemd_cache/
+distro/logs/
+distro/Steam4PS/
+distro/winesapos/
+distro/mesa/build_artifacts/
+distro/mesa/build_artifacts_debug/
+distro/mesa/ps4-gladius-liverpool-patch/mesa-26.2.7-addrlib-debug-print-instrument.patch
+# Hardware data of a specific console/monitor (serials, MACs, UUIDs) and raw dumps
+distro/hardware_ps4_real/
+distro/monitor_edid/
+distro/firmware_gpu/dmesg-*.txt
+distro/firmware_gpu/gladius_real/

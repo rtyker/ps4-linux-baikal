@@ -1,0 +1,155 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/ps4_bridge.c b/drivers/gpu/drm/amd/amdgpu/ps4_bridge.c
+index 88815def0..a81f06fa7 100644
+--- a/drivers/gpu/drm/amd/amdgpu/ps4_bridge.c
++++ b/drivers/gpu/drm/amd/amdgpu/ps4_bridge.c
+@@ -45,6 +45,7 @@
+ #include <linux/i2c.h>
+ #include <linux/i2c-algo-bit.h>
+ #include <linux/firmware.h>
++#include <linux/workqueue.h>
+ 
+ 
+ #include "amdgpu.h"
+@@ -165,6 +166,9 @@ struct ps4_bridge {
+ 	struct drm_connector *connector;
+ 	struct drm_encoder *encoder;
+ 	struct drm_bridge bridge;
++	struct delayed_work hpd_work;
++	bool hpd_poll_enabled;
++	u8 last_hpd_state;
+ 	struct i2c_cmdqueue cq;
+ 	struct mutex mutex;
+ 
+@@ -396,8 +400,104 @@ static void ps4_bridge_clear_global(void *data)
+ 		g_bridge = NULL;
+ }
+ 
+-static void ps4_bridge_retrain_dp(struct ps4_bridge *mn_bridge)
++static u8 ps4_bridge_read_hpd(struct ps4_bridge *mn_bridge)
+ {
++	int res;
++
++	mutex_lock(&mn_bridge->mutex);
++	cq_init(&mn_bridge->cq, 4);
++	cq_read(&mn_bridge->cq, 0x10f4, 16);
++	res = cq_exec(&mn_bridge->cq);
++	if (res >= 0 && mn_bridge->cq.reply.count >= 16) {
++		if (mn_bridge->cq.reply.count >= 8) {
++			u8 *data = mn_bridge->cq.reply.databuf;
++			/* layout: 5 byte header + 3 byte echo (count,addr_hi,addr_lo) + data */
++			u8 val = data[3];
++			mutex_unlock(&mn_bridge->mutex);
++			return (val >> 0) & 0x1;
++		}
++	}
++	mutex_unlock(&mn_bridge->mutex);
++	return 0;
++}
++
++/* Read bridge register 0x705f (VMUTECNT / HDMI output status discriminator).
++ * Good state: 0x10. Bad state after cable replug: 0x90. */
++static u8 ps4_bridge_read_status(struct ps4_bridge *mn_bridge)
++{
++	int res;
++
++	mutex_lock(&mn_bridge->mutex);
++	cq_init(&mn_bridge->cq, 4);
++	cq_read(&mn_bridge->cq, 0x705f, 16);
++	res = cq_exec(&mn_bridge->cq);
++	if (res >= 0 && mn_bridge->cq.reply.count >= 16) {
++		if (mn_bridge->cq.reply.count >= 8) {
++			u8 *data = mn_bridge->cq.reply.databuf;
++			/* layout: 5 byte header + 3 byte echo (count,addr_hi,addr_lo) + data */
++			u8 val = data[3];
++			mutex_unlock(&mn_bridge->mutex);
++			return val;
++		}
++	}
++	mutex_unlock(&mn_bridge->mutex);
++	return 0;
++}
++
++static void ps4_bridge_hpd_work(struct work_struct *work)
++{
++	struct ps4_bridge *mn_bridge =
++		container_of(work, struct ps4_bridge, hpd_work.work);
++	u8 hpd_state;
++
++	if (!mn_bridge->hpd_poll_enabled)
++		return;
++
++	hpd_state = ps4_bridge_read_hpd(mn_bridge);
++	if (hpd_state != mn_bridge->last_hpd_state) {
++		DRM_DEBUG_KMS("HPD state changed: %d -> %d",
++			      mn_bridge->last_hpd_state, hpd_state);
++		mn_bridge->last_hpd_state = hpd_state;
++		if (hpd_state) {
++			DRM_DEBUG_KMS("HPD rising: forcing connector reprobe\n");
++			drm_helper_probe_detect(mn_bridge->connector, NULL, true);
++			drm_kms_helper_connector_hotplug_event(mn_bridge->connector);
++		}
++	}
++
++	/* Bad-state detection: 0x705f == 0x90 means the bridge output stage is
++	 * stuck. Live tests show this is exactly what
++	 * follows an HDMI cable replug, and the HPD bit never rises back, so the
++	 * rising edge alone can never be the trigger. Fire the recovery here. */
++	if (ps4_bridge_read_status(mn_bridge) == 0x90) {
++		DRM_DEBUG_KMS("Bridge bad state (0x705f=0x90): forcing connector reprobe\n");
++		drm_helper_probe_detect(mn_bridge->connector, NULL, true);
++		drm_kms_helper_connector_hotplug_event(mn_bridge->connector);
++	}
++
++	schedule_delayed_work(&mn_bridge->hpd_work, msecs_to_jiffies(500));
++}
++
++static void ps4_bridge_start_hpd_poll(struct ps4_bridge *mn_bridge)
++{
++	if (mn_bridge->hpd_poll_enabled)
++		return;
++
++	mn_bridge->hpd_poll_enabled = true;
++	mn_bridge->last_hpd_state = ps4_bridge_read_hpd(mn_bridge);
++	schedule_delayed_work(&mn_bridge->hpd_work, msecs_to_jiffies(500));
++}
++
++static void ps4_bridge_stop_hpd_poll(struct ps4_bridge *mn_bridge)
++{
++	if (!mn_bridge->hpd_poll_enabled)
++		return;
++
++	mn_bridge->hpd_poll_enabled = false;
++	cancel_delayed_work_sync(&mn_bridge->hpd_work);
++}
++
++static void ps4_bridge_retrain_dp(struct ps4_bridge *mn_bridge){
+ 	struct drm_connector *connector = mn_bridge->connector;
+ 	struct drm_encoder *encoder = mn_bridge->encoder;
+ 	struct amdgpu_connector *amdgpu_connector;
+@@ -845,6 +945,8 @@ static void ps4_bridge_enable(struct drm_bridge *bridge)
+ 	mutex_lock(&mn_bridge->mutex);
+ 	mn_bridge->enabled = success;
+ 	mn_bridge->enabling = false;
++	if (success)
++		ps4_bridge_start_hpd_poll(mn_bridge);
+ 	mutex_unlock(&mn_bridge->mutex);
+ 
+ }
+@@ -884,6 +986,7 @@ static void ps4_bridge_post_disable(struct drm_bridge *bridge)
+ 	mutex_lock(&mn_bridge->mutex);
+ 	mn_bridge->enabled = false;
+ 	mn_bridge->enabling = false;
++	ps4_bridge_stop_hpd_poll(mn_bridge);
+ 	if (!mn_bridge->mode || mn_bridge->idle) {
+ 		mutex_unlock(&mn_bridge->mutex);
+ 		return;
+@@ -1196,6 +1299,9 @@ int ps4_bridge_register(struct drm_connector *connector,
+ 		return ret;
+ 
+ 	mutex_init(&mn_bridge->mutex);
++	INIT_DELAYED_WORK(&mn_bridge->hpd_work, ps4_bridge_hpd_work);
++	mn_bridge->hpd_poll_enabled = false;
++	mn_bridge->last_hpd_state = 0;
+ 
+ 	mn_bridge->encoder = encoder;
+ 	mn_bridge->connector = connector;

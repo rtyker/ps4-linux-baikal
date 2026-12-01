@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Right-click desktop menu for the PS4 Baikal session. Only apps shipped in the image. -->
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="PS4 Baikal">
+    <item label="Steam"><action name="Execute"><command>steam</command></action></item>
+    <menu id="games-menu" label="Emuladores">
+      <item label="RetroArch"><action name="Execute"><command>retroarch</command></action></item>
+      <item label="PCSX2 (PS2)"><action name="Execute"><command>/opt/emulators/pcsx2.AppImage</command></action></item>
+      <item label="DuckStation (PS1)"><action name="Execute"><command>/opt/emulators/duckstation.AppImage</command></action></item>
+      <item label="RMG (Nintendo 64)"><action name="Execute"><command>/opt/emulators/rmg.AppImage</command></action></item>
+    </menu>
+    <item label="Aplicativos"><action name="Execute"><command>rofi -show drun</command></action></item>
+    <separator />
+    <item label="Terminal"><action name="Execute"><command>kitty</command></action></item>
+    <item label="Arquivos"><action name="Execute"><command>thunar</command></action></item>
+    <item label="Navegador"><action name="Execute"><command>firefox</command></action></item>
+    <separator />
+    <item label="Bluetooth"><action name="Execute"><command>blueman-manager</command></action></item>
+    <item label="Som"><action name="Execute"><command>pavucontrol</command></action></item>
+    <item label="Captura de tela"><action name="Execute"><command>rice-screenshot</command></action></item>
+    <separator />
+    <item label="Recarregar Openbox"><action name="Reconfigure" /></item>
+    <item label="Desligar / reiniciar"><action name="Execute"><command>rice-powermenu</command></action></item>
+  </menu>
+</openbox_menu>

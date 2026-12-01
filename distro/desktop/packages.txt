@@ -1,0 +1,29 @@
+# Packages needed by the PS4 Baikal desktop session (install-desktop.sh). One per line.
+xorg-xinit
+xorg-xset
+xorg-setxkbmap
+openbox
+tint2
+feh
+dunst
+libnotify
+volumeicon
+pavucontrol
+xsettingsd
+rofi
+kitty
+thunar
+scrot
+bluez
+bluez-utils
+blueman
+materia-gtk-theme
+papirus-icon-theme
+ttf-jetbrains-mono-nerd
+# Emulation: RetroArch (no ROMs) + N64/PS1 cores; fuse2 runs the AppImages in emulators/
+retroarch
+retroarch-assets-ozone
+libretro-core-info
+libretro-mupen64plus-next
+libretro-beetle-psx-hw
+fuse2

@@ -1,0 +1,875 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
+index d7c1ffbf7..85a384483 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
+@@ -32,12 +32,813 @@
+ #include "amdgpu_reset.h"
+ #include "amdgpu_dev_coredump.h"
+ #include "amdgpu_xgmi.h"
++#include <linux/ktime.h>
++#include <drm/ttm/ttm_bo.h>
++#include "cikd.h"
++#include "gca/gfx_7_2_d.h"
++#include "gmc/gmc_7_1_d.h"
++#include "amdgpu_res_cursor.h"
++#include <drm/ttm/ttm_placement.h>
++#include <drm/ttm/ttm_tt.h>
++
++/*
++ * ====================== HANGDIAG (PS4/GFX7): instrumentacao do timeout ======================
++ * Despeja, no timeout de um job do anel gfx, tudo o que e preciso para saber ONDE o CP parou:
++ *  - estado de todos os aneis (rptr/wptr/fences) e de todos os jobs pendentes do scheduler;
++ *  - os IBs do job (lidos pela VM do job) em hexa e decodificados em PM4, destacando o pacote em que o
++ *    CP parou (CP_IB1_BUFSZ restante) e, para WAIT_REG_MEM/COND_EXEC/EOP, o valor ATUAL da memoria alvo.
++ * Cada linha: "HANGDIAG ev<evento> #<sequencia> t=<ktime ns>". Linhas "-V-" sao KERN_DEBUG (so no dmesg,
++ * nao vao ao console serial). So le: nada e escrito na GPU nem na memoria do usuario.
++ */
++static atomic_t hd_event = ATOMIC_INIT(0);
++static atomic_t hd_seq = ATOMIC_INIT(0);
++static unsigned int hd_ev;
++
++#define HD_MAX_DW 16384
++#define HD(adev, fmt, ...) \
++	dev_err((adev)->dev, "HANGDIAG ev%u #%05d t=%llu: " fmt "\n", hd_ev, atomic_inc_return(&hd_seq), \
++		ktime_get_ns(), ##__VA_ARGS__)
++#define HDV(adev, fmt, ...) \
++	dev_printk(KERN_DEBUG, (adev)->dev, "HANGDIAG ev%u #%05d t=%llu -V-: " fmt "\n", hd_ev, \
++		   atomic_inc_return(&hd_seq), ktime_get_ns(), ##__VA_ARGS__)
++
++/* HDX: nivel erro (console + dmesg) quando @err, senao nivel debug (so dmesg) */
++#define HDX(err, adev, fmt, ...)                      \
++	do {                                          \
++		if (err)                              \
++			HD(adev, fmt, ##__VA_ARGS__); \
++		else                                  \
++			HDV(adev, fmt, ##__VA_ARGS__); \
++	} while (0)
++
++static const char *hd_opname(u32 op)
++{
++	switch (op) {
++	case PACKET3_NOP: return "NOP";
++	case PACKET3_SET_BASE: return "SET_BASE";
++	case PACKET3_CLEAR_STATE: return "CLEAR_STATE";
++	case PACKET3_DISPATCH_DIRECT: return "DISPATCH_DIRECT";
++	case PACKET3_DISPATCH_INDIRECT: return "DISPATCH_INDIRECT";
++	case PACKET3_ATOMIC_MEM: return "ATOMIC_MEM";
++	case PACKET3_COND_EXEC: return "COND_EXEC";
++	case PACKET3_DRAW_INDIRECT: return "DRAW_INDIRECT";
++	case PACKET3_DRAW_INDEX_INDIRECT: return "DRAW_INDEX_INDIRECT";
++	case PACKET3_DRAW_INDEX_2: return "DRAW_INDEX_2";
++	case PACKET3_CONTEXT_CONTROL: return "CONTEXT_CONTROL";
++	case PACKET3_DRAW_INDEX_AUTO: return "DRAW_INDEX_AUTO";
++	case PACKET3_NUM_INSTANCES: return "NUM_INSTANCES";
++	case PACKET3_INDIRECT_BUFFER_CONST: return "INDIRECT_BUFFER_CONST";
++	case PACKET3_WRITE_DATA: return "WRITE_DATA";
++	case PACKET3_MEM_SEMAPHORE: return "MEM_SEMAPHORE";
++	case PACKET3_WAIT_REG_MEM: return "WAIT_REG_MEM";
++	case PACKET3_INDIRECT_BUFFER: return "INDIRECT_BUFFER";
++	case PACKET3_COPY_DATA: return "COPY_DATA";
++	case PACKET3_PFP_SYNC_ME: return "PFP_SYNC_ME";
++	case PACKET3_SURFACE_SYNC: return "SURFACE_SYNC";
++	case PACKET3_COND_WRITE: return "COND_WRITE";
++	case PACKET3_EVENT_WRITE: return "EVENT_WRITE";
++	case PACKET3_EVENT_WRITE_EOP: return "EVENT_WRITE_EOP";
++	case PACKET3_EVENT_WRITE_EOS: return "EVENT_WRITE_EOS";
++	case PACKET3_RELEASE_MEM: return "RELEASE_MEM";
++	case PACKET3_PREAMBLE_CNTL: return "PREAMBLE_CNTL";
++	case PACKET3_DMA_DATA: return "DMA_DATA";
++	case PACKET3_ACQUIRE_MEM: return "ACQUIRE_MEM";
++	case PACKET3_SET_CONFIG_REG: return "SET_CONFIG_REG";
++	case PACKET3_SET_CONTEXT_REG: return "SET_CONTEXT_REG";
++	case PACKET3_SET_SH_REG: return "SET_SH_REG";
++	case PACKET3_SET_UCONFIG_REG: return "SET_UCONFIG_REG";
++	case PACKET3_INCREMENT_CE_COUNTER: return "INCREMENT_CE_COUNTER";
++	case PACKET3_INCREMENT_DE_COUNTER: return "INCREMENT_DE_COUNTER";
++	case PACKET3_WAIT_ON_CE_COUNTER: return "WAIT_ON_CE_COUNTER";
++	case PACKET3_WAIT_ON_DE_COUNTER_DIFF: return "WAIT_ON_DE_COUNTER_DIFF";
++	case PACKET3_SWITCH_BUFFER: return "SWITCH_BUFFER";
++	default: return "?";
++	}
++}
++
++/* Le @ndw dwords do endereco virtual @va da VM @vm. Retorna o que conseguiu ler em *@got. Sem esperar fences. */
++static int hd_read(struct amdgpu_vm *vm, u64 va, u32 *dst, u32 ndw, u32 *got)
++{
++	struct dma_resv *resv;
++	u32 done = 0;
++	int ret = 0;
++
++	*got = 0;
++	if (!vm || !vm->root.bo)
++		return -EINVAL;
++	resv = vm->root.bo->tbo.base.resv;
++	if (!dma_resv_trylock(resv))
++		return -EBUSY;
++
++	while (done < ndw) {
++		u64 cur = va + (u64)done * 4;
++		struct amdgpu_bo_va_mapping *m = amdgpu_vm_bo_lookup_mapping(vm, cur >> AMDGPU_GPU_PAGE_SHIFT);
++		struct amdgpu_bo *bo;
++		struct ttm_bo_kmap_obj kmap;
++		u64 off, avail, bo_size;
++		bool iomem;
++		u8 *virt;
++		u32 chunk;
++
++		if (!m || !m->bo_va || !m->bo_va->base.bo) {
++			ret = -ENOENT;
++			break;
++		}
++		bo = m->bo_va->base.bo;
++		if (bo->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) {
++			ret = -EPERM;
++			break;
++		}
++		bo_size = amdgpu_bo_size(bo);
++		off = m->offset + (cur - (m->start << AMDGPU_GPU_PAGE_SHIFT)); /* offset dentro do BO */
++		if (off >= bo_size) {
++			ret = -ERANGE;
++			break;
++		}
++		avail = min_t(u64, ((m->last + 1) << AMDGPU_GPU_PAGE_SHIFT) - cur, bo_size - off);
++		chunk = min_t(u64, (u64)(ndw - done) * 4, avail) / 4;
++		if (!chunk) {
++			ret = -ERANGE;
++			break;
++		}
++		if (ttm_bo_kmap(&bo->tbo, off >> PAGE_SHIFT, PFN_UP((off & ~PAGE_MASK) + (u64)chunk * 4), &kmap)) {
++			ret = -EIO;
++			break;
++		}
++		virt = ttm_kmap_obj_virtual(&kmap, &iomem);
++		virt += off & ~PAGE_MASK;
++		if (iomem)
++			memcpy_fromio(dst + done, (void __iomem *)virt, chunk * 4);
++		else
++			memcpy(dst + done, virt, chunk * 4);
++		ttm_bo_kunmap(&kmap);
++		done += chunk;
++	}
++	dma_resv_unlock(resv);
++	*got = done;
++	return ret;
++}
++
++/* VMID do job travado: usado para percorrer a tabela de paginas REAL do hardware (hd_pte_walk) */
++static u32 hd_vmid;
++
++/* registradores de VM / MC / L2 (GMC 7.x) */
++static void hd_vm_regs(struct amdgpu_device *adev)
++{
++	static const struct {
++		const char *name;
++		u32 reg;
++	} regs[] = {
++#define HD_G(x) { #x, mm##x }
++		HD_G(VM_L2_STATUS), HD_G(VM_L2_CNTL), HD_G(VM_L2_CNTL2), HD_G(VM_L2_CNTL3), HD_G(VM_CONTEXT1_CNTL),
++		HD_G(VM_CONTEXT1_CNTL2), HD_G(VM_CONTEXT1_PROTECTION_FAULT_STATUS), HD_G(VM_CONTEXT1_PROTECTION_FAULT_ADDR),
++		HD_G(VM_CONTEXT1_PROTECTION_FAULT_DEFAULT_ADDR), HD_G(VM_CONTEXT1_PAGE_TABLE_START_ADDR),
++		HD_G(VM_CONTEXT1_PAGE_TABLE_END_ADDR), HD_G(MC_VM_SYSTEM_APERTURE_LOW_ADDR),
++		HD_G(MC_VM_SYSTEM_APERTURE_HIGH_ADDR), HD_G(MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR), HD_G(MC_VM_FB_LOCATION),
++		HD_G(MC_VM_AGP_BASE), HD_G(MC_VM_AGP_TOP), HD_G(MC_VM_AGP_BOT), HD_G(MC_VM_MX_L1_TLB_CNTL), HD_G(MC_ARB_RAMCFG),
++#undef HD_G
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		HD(adev, "reg %s [0x%04x]=0x%08x", regs[i].name, regs[i].reg, RREG32(regs[i].reg));
++	HD(adev, "vm_manager: num_level=%u block_size=%u root_level=%d | gmc: vram_start=0x%llx vram_end=0x%llx",
++	   adev->vm_manager.num_level, adev->vm_manager.block_size, (int)adev->vm_manager.root_level,
++	   adev->gmc.vram_start, adev->gmc.vram_end);
++}
++
++/* le 8 bytes da VRAM pelo endereco MC (so se estiver dentro da VRAM) */
++static u64 hd_vram_q(struct amdgpu_device *adev, u64 mc, bool *ok)
++{
++	u64 v = 0;
++
++	*ok = false;
++	if (mc < adev->gmc.vram_start || mc + 8 > adev->gmc.vram_end + 1)
++		return 0;
++	amdgpu_device_vram_access(adev, mc - adev->gmc.vram_start, &v, 8, false);
++	*ok = true;
++	return v;
++}
++
++/*
++ * Percorre a tabela de paginas que o HARDWARE usa para @vmid (base lida do registrador VM_CONTEXTn_PAGE_TABLE_BASE_ADDR,
++ * PDE e PTE lidos da VRAM). Mostra o PTE real: valido(bit0) sistema(bit1) snoop(bit2) e o endereco fisico (bits 39:12).
++ */
++static void hd_pte_walk(struct amdgpu_device *adev, u32 vmid, u64 va, const char *tag)
++{
++	u32 reg = vmid < 8 ? mmVM_CONTEXT0_PAGE_TABLE_BASE_ADDR + vmid : mmVM_CONTEXT8_PAGE_TABLE_BASE_ADDR + vmid - 8;
++	u64 pd = (u64)RREG32(reg) << 12;
++	u64 start = RREG32(mmVM_CONTEXT1_PAGE_TABLE_START_ADDR);
++	u32 bs = adev->vm_manager.block_size;
++	u64 page = (va >> 12) - start;
++	u64 pde_idx = page >> bs, pte_idx = page & ((1ULL << bs) - 1);
++	bool ok1 = false, ok2 = false;
++	u64 pde = hd_vram_q(adev, pd + pde_idx * 8, &ok1);
++	u64 pt = pde & 0x000000fffffff000ULL;
++	u64 pte = ok1 ? hd_vram_q(adev, pt + pte_idx * 8, &ok2) : 0;
++
++	HD(adev,
++	   "%s: PTE do HW vmid=%u va=0x%llx: PD_BASE=0x%llx pagina=0x%llx PDE[%llu]=%s0x%016llx PT=0x%llx PTE[%llu]=%s0x%016llx",
++	   tag, vmid, va, pd, page, pde_idx, ok1 ? "" : "(ilegivel) ", pde, pt, pte_idx, ok2 ? "" : "(ilegivel) ", pte);
++	if (ok2)
++		HD(adev, "%s:   PTE decodificado: valido=%llu sistema=%llu snoop=%llu bits_3_6=0x%llx end_fisico=0x%llx",
++		   tag, pte & 1, (pte >> 1) & 1, (pte >> 2) & 1, (pte >> 3) & 0xf, pte & 0x000000fffffff000ULL);
++}
++
++/*
++ * Tudo sobre um endereco virtual da GPU na VM @vm: mapeamento, BO (dominio, onde esta), endereco que a CPU ve
++ * (DMA/fisico da pagina se GTT; MC se VRAM), flags de PTE que o driver calcula, 8 dwords lidos pela CPU e o PTE real
++ * do hardware (hd_pte_walk).
++ */
++static void hd_vaddr(struct amdgpu_device *adev, struct amdgpu_vm *vm, u64 va, const char *tag)
++{
++	struct amdgpu_bo_va_mapping *m;
++	struct dma_resv *resv;
++	u32 w[8] = { 0 }, got = 0;
++	int r;
++
++	if (!vm || !vm->root.bo || !va) {
++		HD(adev, "%s: va=0x%llx sem VM", tag, va);
++		return;
++	}
++	resv = vm->root.bo->tbo.base.resv;
++	if (!dma_resv_trylock(resv)) {
++		HD(adev, "%s: va=0x%llx VM ocupada", tag, va);
++	} else {
++		m = amdgpu_vm_bo_lookup_mapping(vm, va >> AMDGPU_GPU_PAGE_SHIFT);
++		if (!m) {
++			HD(adev, "%s: va=0x%llx NAO MAPEADO nesta VM", tag, va);
++		} else if (!m->bo_va || !m->bo_va->base.bo) {
++			HD(adev, "%s: va=0x%llx mapeado sem BO (flags=0x%x)", tag, va, m->flags);
++		} else {
++			struct amdgpu_bo *bo = m->bo_va->base.bo;
++			u64 off = m->offset + (va - (m->start << AMDGPU_GPU_PAGE_SHIFT));
++			int mt = bo->tbo.resource ? (int)bo->tbo.resource->mem_type : -1;
++
++			HD(adev,
++			   "%s: va=0x%llx BO tamanho=%llu off=0x%llx preferido=0x%x permitido=0x%x flags=0x%llx mem_type=%d map=[0x%llx..0x%llx] map_flags=0x%x",
++			   tag, va, (u64)amdgpu_bo_size(bo), off, bo->preferred_domains, bo->allowed_domains, (u64)bo->flags, mt,
++			   m->start << AMDGPU_GPU_PAGE_SHIFT, ((m->last + 1) << AMDGPU_GPU_PAGE_SHIFT) - 1, m->flags);
++			if (bo->tbo.resource)
++				HD(adev, "%s:   flags de PTE calculadas pelo driver (amdgpu_ttm_tt_pte_flags)=0x%llx", tag,
++				   amdgpu_ttm_tt_pte_flags(adev, bo->tbo.ttm, bo->tbo.resource));
++			if (mt == TTM_PL_TT && bo->tbo.ttm && (off >> PAGE_SHIFT) < bo->tbo.ttm->num_pages) {
++				u64 pg = off >> PAGE_SHIFT;
++				struct page *p = bo->tbo.ttm->pages ? bo->tbo.ttm->pages[pg] : NULL;
++
++				HD(adev, "%s:   GTT pagina %llu: dma_addr=0x%llx fisico=0x%llx", tag, pg,
++				   bo->tbo.ttm->dma_address ? (u64)bo->tbo.ttm->dma_address[pg] : 0ULL,
++				   p ? (u64)page_to_phys(p) : 0ULL);
++			} else if (mt == TTM_PL_VRAM) {
++				struct amdgpu_res_cursor cur;
++
++				amdgpu_res_first(bo->tbo.resource, off, 4, &cur);
++				u32 vw[4] = { 0 };
++
++				HD(adev, "%s:   VRAM offset=0x%llx MC=0x%llx", tag, cur.start, cur.start + adev->gmc.vram_start);
++				/* le pela abertura da VRAM (contorna NO_CPU_ACCESS do BO) */
++				if (cur.start + sizeof(vw) <= adev->gmc.real_vram_size) {
++					amdgpu_device_vram_access(adev, cur.start, vw, sizeof(vw), false);
++					HD(adev, "%s:   conteudo na VRAM: %08x %08x %08x %08x", tag, vw[0], vw[1], vw[2], vw[3]);
++				}
++			}
++		}
++		dma_resv_unlock(resv);
++	}
++	r = hd_read(vm, va & ~3ULL, w, 8, &got);
++	HD(adev, "%s: CPU le va=0x%llx: ret=%d got=%u: %08x %08x %08x %08x %08x %08x %08x %08x", tag, va, r, got, w[0], w[1],
++	   w[2], w[3], w[4], w[5], w[6], w[7]);
++	hd_pte_walk(adev, hd_vmid, va, tag);
++}
++
++static void hd_hex(struct amdgpu_device *adev, const char *tag, u64 va, const u32 *p, u32 n)
++{
++	u32 i, k;
++
++	for (i = 0; i < n; i += 8) {
++		u32 w[8] = { 0 };
++
++		for (k = 0; k < 8 && i + k < n; k++)
++			w[k] = p[i + k];
++		HDV(adev, "%s va=0x%llx +0x%04x: %08x %08x %08x %08x %08x %08x %08x %08x", tag, va + (u64)i * 4, i,
++		    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++	}
++}
++
++/* Decodifica o pacote em @off; devolve o tamanho em dwords. @vm e usado para ler o valor atual da memoria alvo. */
++static u32 hd_pkt(struct amdgpu_device *adev, struct amdgpu_vm *vm, const char *tag, const u32 *ib, u32 len, u32 off,
++		  bool err)
++{
++	u32 h = ib[off], op, cnt, i;
++	char body[160];
++	int n = 0;
++
++	if ((h >> 30) != 3) {
++		HDX(err, adev, "%s +0x%04x: tipo %u hdr=%08x", tag, off, h >> 30, h);
++		return 1; /* IBs do PS4/GFX7 so tem tipo 3; qualquer outra coisa e anotada e avanca 1 dword */
++	}
++	op = (h >> 8) & 0xff;
++	cnt = ((h >> 16) & 0x3fff) + 1; /* dwords de corpo */
++	body[0] = 0;
++	for (i = 0; i < cnt && i < 8 && off + 1 + i < len; i++)
++		n += scnprintf(body + n, sizeof(body) - n, " %08x", ib[off + 1 + i]);
++	HDX(err, adev, "%s +0x%04x: %s(0x%02x) corpo=%u dw hdr=%08x:%s%s", tag, off, hd_opname(op), op, cnt, h, body,
++	    cnt > 8 ? " ..." : "");
++
++	if (op == PACKET3_WAIT_REG_MEM && cnt >= 6 && off + 6 < len) {
++		/* corpo: flags | addr_lo(ou reg) | addr_hi | referencia | mascara | intervalo */
++		u32 flags = ib[off + 1], func = flags & 7, mem = (flags >> 4) & 1, pfp = (flags >> 8) & 1;
++		u64 a = ((u64)ib[off + 3] << 32) | (ib[off + 2] & ~3u);
++		u32 ref = ib[off + 4], mask = ib[off + 5], now = 0xdeadbeef, got = 0;
++		static const char *const fn[] = { "sempre", "<", "<=", "==", "!=", ">=", ">", "?" };
++
++		if (mem)
++			hd_read(vm, a, &now, 1, &got);
++		HDX(err, adev,
++		    "%s +0x%04x:   WAIT_REG_MEM motor=%s espaco=%s funcao=%s alvo=0x%llx ref=0x%08x mask=0x%08x valor_atual=%s0x%08x",
++		    tag, off, pfp ? "PFP" : "ME", mem ? "memoria" : "registrador", fn[func], a, ref, mask,
++		    (mem && !got) ? "(ilegivel) " : "", now);
++		if (err && mem)
++			hd_vaddr(adev, vm, a, "  alvo_WAIT");
++	} else if (op == PACKET3_COPY_DATA && cnt >= 5 && off + 5 < len) {
++		/* corpo: controle | src_lo | src_hi | dst_lo | dst_hi; SRC_SEL[3:0] 1/2=memoria, DST_SEL[11:8] 1/2/5=memoria */
++		u32 c = ib[off + 1], ss = c & 0xf, ds = (c >> 8) & 0xf;
++		u64 src = ((u64)ib[off + 3] << 32) | ib[off + 2], dst = ((u64)ib[off + 5] << 32) | ib[off + 4];
++		bool smem = ss == 1 || ss == 2, dmem = ds == 1 || ds == 2 || ds == 5;
++
++		HDX(err, adev, "%s +0x%04x:   COPY_DATA src_sel=%u (%s) src=0x%llx -> dst_sel=%u (%s) dst=0x%llx 64bit=%u wr_confirm=%u motor=%u",
++		    tag, off, ss, smem ? "memoria" : (ss == 0 ? "registrador" : (ss == 5 ? "imediato" : "outro")), src, ds,
++		    dmem ? "memoria" : (ds == 0 ? "registrador" : "outro"), dst, (c >> 16) & 1, (c >> 20) & 1, c >> 30);
++		if (err && smem)
++			hd_vaddr(adev, vm, src, "  origem_COPY_DATA");
++		if (err && ds == 0)
++			HD(adev, "%s +0x%04x:   registrador destino agora: [0x%llx]=0x%08x [0x%llx]=0x%08x", tag, off, dst,
++			   RREG32((u32)dst), dst + 1, RREG32((u32)dst + 1));
++		if (err && dmem)
++			hd_vaddr(adev, vm, dst, "  destino_COPY_DATA");
++	} else if (op == PACKET3_WRITE_DATA && cnt >= 4 && off + 4 < len) {
++		/* corpo: controle | addr_lo | addr_hi | dado...; DST_SEL[11:8] 5=memoria; ENGINE_SEL[31:30] 0=ME 1=PFP */
++		u32 c = ib[off + 1], ds = (c >> 8) & 0xf, eng = c >> 30;
++		u64 a = ((u64)ib[off + 3] << 32) | (ib[off + 2] & ~3u);
++		u32 now = 0xdeadbeef, got = 0, val = ib[off + 4];
++
++		if (ds == 5)
++			hd_read(vm, a, &now, 1, &got);
++		HDX(err, adev, "%s +0x%04x:   WRITE_DATA motor=%s dst_sel=%u alvo=0x%llx escreve=0x%08x agora=%s0x%08x%s", tag, off,
++		    eng == 1 ? "PFP" : (eng == 0 ? "ME" : "CE"), ds, a, val, (ds == 5 && !got) ? "(ilegivel) " : "", now,
++		    (ds == 5 && got && now == val) ? "  [EXECUTOU]" :
++		    ((ds == 5 && got && (val >> 24) == 0x4d) ? "  [MARCADOR: NAO EXECUTOU]" : ""));
++	} else if (op == PACKET3_DMA_DATA && cnt >= 6 && off + 6 < len) {
++		/* corpo: controle | src_lo | src_hi | dst_lo | dst_hi | comando; SRC_SEL[30:29] 0=memoria; DST_SEL[21:20] 0=memoria */
++		u32 c = ib[off + 1], ss = (c >> 29) & 3, ds = (c >> 20) & 3;
++		u64 src = ((u64)ib[off + 3] << 32) | ib[off + 2], dst = ((u64)ib[off + 5] << 32) | ib[off + 4];
++
++		HDX(err, adev, "%s +0x%04x:   DMA_DATA src_sel=%u src=0x%llx dst_sel=%u dst=0x%llx bytes=%u cp_sync=%u", tag, off,
++		    ss, src, ds, dst, ib[off + 6] & 0x1fffff, c >> 31);
++		if (err && ss == 0)
++			hd_vaddr(adev, vm, src, "  origem_DMA_DATA");
++		if (err && ds == 0)
++			hd_vaddr(adev, vm, dst, "  destino_DMA_DATA");
++	} else if (op == PACKET3_COND_EXEC && cnt >= 4 && off + 4 < len) {
++		/* corpo: addr_lo | addr_hi | reservado | exec_count */
++		u64 a = ((u64)ib[off + 2] << 32) | (ib[off + 1] & ~3u);
++		u32 now = 0xdeadbeef, got = 0;
++
++		hd_read(vm, a, &now, 1, &got);
++		HDX(err, adev, "%s +0x%04x:   COND_EXEC alvo=0x%llx valor_atual=%s0x%08x exec_count=%u", tag, off, a,
++		    got ? "" : "(ilegivel) ", now, ib[off + 4]);
++		if (err)
++			hd_vaddr(adev, vm, a, "  alvo_COND_EXEC");
++	} else if (op == PACKET3_EVENT_WRITE_EOP && cnt >= 5 && off + 5 < len) {
++		/* corpo: evento | addr_lo | addr_hi(16)+sel | dado_lo | dado_hi */
++		u64 a = ((u64)(ib[off + 3] & 0xffff) << 32) | (ib[off + 2] & ~3u);
++		u32 now = 0xdeadbeef, got = 0;
++
++		hd_read(vm, a, &now, 1, &got);
++		HDX(err, adev, "%s +0x%04x:   EOP escreve em 0x%llx valor=0x%08x%08x (agora na memoria: %s0x%08x)", tag, off, a,
++		    ib[off + 5], ib[off + 4], got ? "" : "(ilegivel) ", now);
++		if (err)
++			hd_vaddr(adev, vm, a, "  alvo_EOP");
++	} else if ((op == PACKET3_INDIRECT_BUFFER || op == PACKET3_INDIRECT_BUFFER_CONST) && cnt >= 3 && off + 3 < len) {
++		/* corpo: base_lo | base_hi | tamanho(20)+vmid(4 em 24) */
++		HDX(err, adev, "%s +0x%04x:   IB aninhado base=0x%08x%08x tamanho=%u dw vmid=%u bits_20_23=0x%x", tag, off,
++		    ib[off + 2], ib[off + 1], ib[off + 3] & 0xfffff, (ib[off + 3] >> 24) & 0xf, (ib[off + 3] >> 20) & 0xf);
++		if (err)
++			hd_vaddr(adev, vm, ((u64)ib[off + 2] << 32) | ib[off + 1], "  alvo_IB");
++	}
++	return cnt + 1;
++}
++
++/* Le, imprime em hexa e decodifica um IB. @stop = dword onde o CP parou (ou ~0 se desconhecido). */
++static void hd_ib(struct amdgpu_device *adev, struct amdgpu_vm *vm, const char *tag, u64 va, u32 len_dw, u32 stop)
++{
++	u32 n = min_t(u32, len_dw, HD_MAX_DW), got = 0, off, win_start = 0, k = 0;
++	u32 *buf = kvzalloc((n + 16) * sizeof(u32), GFP_KERNEL);
++	int r;
++
++	if (!buf) {
++		HD(adev, "%s: sem memoria para ler o IB", tag);
++		return;
++	}
++	r = hd_read(vm, va, buf, n, &got);
++	HD(adev, "%s: IB va=0x%llx tamanho=%u dw: leu %u dw (ret=%d)%s", tag, va, len_dw, got, r,
++	   r ? "  <-- LEITURA INCOMPLETA" : "");
++	hd_hex(adev, tag, va, buf, got);
++
++	/* passada 1 (nivel debug): decodifica o IB inteiro e acha o indice do pacote que contem @stop */
++	for (off = 0; off < got; k++) {
++		u32 h = buf[off];
++		u32 sz = (h >> 30) == 3 ? (((h >> 16) & 0x3fff) + 2) : 1;
++
++		hd_pkt(adev, vm, tag, buf, got, off, false);
++		if (stop != ~0u && off <= stop && stop < off + sz)
++			win_start = k;
++		off += sz;
++	}
++	/* passada 2 (nivel erro, vai ao console): janela de pacotes ao redor do dword de parada */
++	if (stop != ~0u && stop < got) {
++		u32 idx = 0, first = win_start > 30 ? win_start - 30 : 0;
++
++		HD(adev, "%s: ===== CP PAROU NO DWORD 0x%x (%u): pacote #%u; janela [%u..%u] =====", tag, stop, stop,
++		   win_start, first, win_start + 15);
++		for (off = 0; off < got && idx <= win_start + 15; idx++) {
++			u32 h = buf[off];
++			u32 sz = (h >> 30) == 3 ? (((h >> 16) & 0x3fff) + 2) : 1;
++
++			if (idx >= first) {
++				if (idx == win_start)
++					HD(adev, "%s: >>>>> PACOTE ONDE O CP ESTA (contem o dword de parada) >>>>>", tag);
++				hd_pkt(adev, vm, tag, buf, got, off, true);
++			}
++			off += sz;
++		}
++	}
++	kvfree(buf);
++}
++
++static void hd_rings(struct amdgpu_device *adev)
++{
++	unsigned int i;
++
++	for (i = 0; i < adev->num_rings; i++) {
++		struct amdgpu_ring *r = adev->rings[i];
++
++		if (!r || !r->sched.ready)
++			continue;
++		HD(adev, "anel %-12s last_seq=%u sync_seq=%u fence_mem=0x%08x rptr=0x%llx wptr=0x%llx", r->name,
++		   atomic_read(&r->fence_drv.last_seq), r->fence_drv.sync_seq,
++		   r->fence_drv.cpu_addr ? le32_to_cpu(*r->fence_drv.cpu_addr) : 0xdeadbeef, (u64)amdgpu_ring_get_rptr(r),
++		   (u64)amdgpu_ring_get_wptr(r));
++	}
++}
++
++/*
++ * Amostra o CP varias vezes: se RPTR/IB1_BUFSZ/HEADER_DUMP mudam entre as amostras o CP esta avancando
++ * (lento); se ficam IGUAIS ele esta parado exatamente naquele pacote.
++ */
++static void hd_cp_sample(struct amdgpu_device *adev)
++{
++	int s;
++
++	for (s = 0; s < 6; s++) {
++		HD(adev,
++		   "amostra CP %d: RPTR=0x%x IB1_BUFSZ=0x%x IB1_OFF=0x%x IB2_BUFSZ=0x%x PFP_HDR=0x%08x ME_HDR=0x%08x CE_HDR=0x%08x CP_STAT=0x%08x GRBM=0x%08x",
++		   s, RREG32(mmCP_RB0_RPTR), RREG32(mmCP_IB1_BUFSZ), RREG32(mmCP_IB1_OFFSET), RREG32(mmCP_IB2_BUFSZ),
++		   RREG32(mmCP_PFP_HEADER_DUMP), RREG32(mmCP_ME_HEADER_DUMP), RREG32(mmCP_CE_HEADER_DUMP),
++		   RREG32(mmCP_STAT), RREG32(mmGRBM_STATUS));
++		msleep(20);
++	}
++}
++
++/*
++ * Varre o ring do kernel atras de INDIRECT_BUFFER (header 0xc0023f0x / 0xc0023300+x): lista todos (nivel debug) e
++ * devolve tamanho/vmid do que referencia @want (o IB1 do CP). Examina cada dword (sem supor alinhamento de pacote).
++ */
++static bool hd_ring_find_ib(struct amdgpu_device *adev, struct amdgpu_ring *ring, u64 want, u32 *len, u32 *vmid)
++{
++	u32 n = ring->buf_mask + 1, i;
++	bool found = false;
++
++	for (i = 0; i + 3 < n; i++) {
++		u32 h = ring->ring[i];
++
++		if ((h & 0xfffffffc) == 0xc0023f00 || (h & 0xfffffffc) == 0xc0023300) {
++			u64 base = ((u64)ring->ring[i + 2] << 32) | ring->ring[i + 1];
++			u32 sz = ring->ring[i + 3] & 0xfffff, vm = (ring->ring[i + 3] >> 24) & 0xf;
++
++			HDV(adev, "ring[0x%03x]: INDIRECT_BUFFER base=0x%llx tamanho=%u dw vmid=%u%s", i, base, sz, vm,
++			    base == want ? "  <== IB1 DO CP" : "");
++			if (want && base == want) {
++				*len = sz;
++				*vmid = vm;
++				found = true;
++			}
++		}
++	}
++	return found;
++}
++
++static void hd_ring_hex(struct amdgpu_device *adev, struct amdgpu_ring *ring, u32 center)
++{
++	u32 mask = ring->buf_mask, start = (center - 64) & mask, i;
++	u32 *tmp = kvzalloc(256 * sizeof(u32), GFP_KERNEL);
++
++	if (!tmp)
++		return;
++	for (i = 0; i < 256; i++)
++		tmp[i] = ring->ring[(start + i) & mask];
++	HD(adev, "ring hex: 256 dw a partir do indice 0x%x (RPTR do CP=0x%x esta no deslocamento 64)", start, center);
++	hd_hex(adev, "ring", start, tmp, 256);
++	kvfree(tmp);
++}
++
++/*
++ * Registradores do CP que localizam a parada sem depender do pacote atual: estado do fetcher (CPF), contadores
++ * CE/DE, filas internas e o ultimo fence que o EOP escreveu. Os *_HEADER_DUMP sao um HISTORICO rotativo
++ * (cada leitura devolve outro header): lidos 16 vezes seguidas para registrar a sequencia.
++ */
++static void hd_regs_more(struct amdgpu_device *adev)
++{
++	static const struct {
++		const char *name;
++		u32 reg;
++	} regs[] = {
++#define HD_R(x) { #x, mm##x }
++		HD_R(CP_EOP_LAST_FENCE_LO), HD_R(CP_EOP_LAST_FENCE_HI), HD_R(CP_CE_DE_COUNT), HD_R(CP_DE_CE_COUNT),
++		HD_R(CP_DE_DE_COUNT), HD_R(CP_DE_LAST_INVAL_COUNT), HD_R(CP_ROQ_AVAIL), HD_R(CP_STQ_AVAIL),
++		HD_R(CP_MEQ_AVAIL), HD_R(CP_STQ_STAT), HD_R(CP_CPF_STATUS), HD_R(CP_CPF_BUSY_STAT),
++		HD_R(CP_CPF_STALLED_STAT1), HD_R(CP_STALLED_STAT1), HD_R(CP_STALLED_STAT2), HD_R(CP_STALLED_STAT3),
++		HD_R(CP_STAT), HD_R(CP_ROQ_RB_STAT), HD_R(CP_ROQ_IB1_STAT), HD_R(CP_ROQ_IB2_STAT), HD_R(CP_MEQ_STAT),
++#undef HD_R
++	};
++	u32 pfp[16], me[16], ce[16];
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		HD(adev, "reg %s [0x%04x]=0x%08x", regs[i].name, regs[i].reg, RREG32(regs[i].reg));
++	for (i = 0; i < 16; i++)
++		pfp[i] = RREG32(mmCP_PFP_HEADER_DUMP);
++	for (i = 0; i < 16; i++)
++		me[i] = RREG32(mmCP_ME_HEADER_DUMP);
++	for (i = 0; i < 16; i++)
++		ce[i] = RREG32(mmCP_CE_HEADER_DUMP);
++	for (i = 0; i < 16; i++)
++		HD(adev, "historico de headers [%02u]: PFP=0x%08x(%s) ME=0x%08x(%s) CE=0x%08x(%s)", i,
++		   pfp[i], hd_opname((pfp[i] >> 8) & 0xff), me[i], hd_opname((me[i] >> 8) & 0xff),
++		   ce[i], hd_opname((ce[i] >> 8) & 0xff));
++}
++
++/*
++ * Quem e dono do endereco @va? Procura em TODAS as VMs (nao so na do job): imprime pasid, processo, BO
++ * (tamanho, dominios, onde esta agora: VRAM/GTT/SYSTEM, flags) e as flags do mapeamento; depois le @ndw dwords.
++ */
++static void hd_owner(struct amdgpu_device *adev, u64 va, const char *tag, u32 ndw, struct amdgpu_vm *prefer)
++{
++	struct amdgpu_vm *v, *found = NULL;
++	unsigned long idx, xaflags, found_pasid = 0;
++	unsigned int hits = 0;
++
++	if (!va) {
++		HD(adev, "%s: endereco 0", tag);
++		return;
++	}
++	xa_lock_irqsave(&adev->vm_manager.pasids, xaflags);
++	xa_for_each(&adev->vm_manager.pasids, idx, v) {
++		struct dma_resv *resv;
++		struct amdgpu_bo_va_mapping *m;
++
++		if (!v || !v->root.bo)
++			continue;
++		resv = v->root.bo->tbo.base.resv;
++		if (!dma_resv_trylock(resv)) {
++			HD(adev, "%s: pasid %lu: VM ocupada (nao foi possivel olhar)", tag, idx);
++			continue;
++		}
++		m = amdgpu_vm_bo_lookup_mapping(v, va >> AMDGPU_GPU_PAGE_SHIFT);
++		if (m) {
++			struct amdgpu_bo *bo = (m->bo_va) ? m->bo_va->base.bo : NULL;
++
++			hits++;
++			HD(adev,
++			   "%s: va=0x%llx ESTA MAPEADO no pasid %lu: mapeamento [0x%llx..0x%llx] offset_no_bo=0x%llx pte_flags=0x%x",
++			   tag, va, idx, m->start << AMDGPU_GPU_PAGE_SHIFT,
++			   ((m->last + 1) << AMDGPU_GPU_PAGE_SHIFT) - 1, m->offset, m->flags);
++			if (bo)
++				HD(adev,
++				   "%s:   BO tamanho=%llu preferido=0x%x permitido=0x%x flags=0x%llx agora_em=%d (0=SYSTEM 1=TT/GTT 2=VRAM)",
++				   tag, (u64)amdgpu_bo_size(bo), bo->preferred_domains, bo->allowed_domains, (u64)bo->flags,
++				   bo->tbo.resource ? (int)bo->tbo.resource->mem_type : -1);
++			else
++				HD(adev, "%s:   mapeamento sem BO", tag);
++			/* a VM do job travado tem prioridade (o mesmo VA existe em varios processos) */
++			if (!found || (v == prefer && found != prefer)) {
++				found = v;
++				found_pasid = idx;
++			}
++		}
++		dma_resv_unlock(resv);
++	}
++	xa_unlock_irqrestore(&adev->vm_manager.pasids, xaflags);
++
++	HD(adev, "%s: va=0x%llx encontrado em %u VM(s)", tag, va, hits);
++	if (found) {
++		struct amdgpu_task_info *ti = amdgpu_vm_get_task_info_vm(found);
++
++		if (ti) {
++			HD(adev, "%s: dono pasid %lu = processo %s pid %d tgid %d", tag, found_pasid, ti->task.comm,
++			   ti->task.pid, ti->tgid);
++			amdgpu_vm_put_task_info(ti);
++		}
++		hd_ib(adev, found, tag, va, ndw, ~0u);
++	}
++}
++
++/*
++ * Segue a cadeia de IBs a partir dos IBs do job (INDIRECT_BUFFER dentro de um IB = IB encadeado/aninhado) ate achar o
++ * pacote que aponta para @want (o IB1 do CP). Devolve o tamanho declarado nesse pacote. Lista todos os elos (nivel erro).
++ */
++static bool hd_chain_find(struct amdgpu_device *adev, struct amdgpu_job *job, u64 want, u32 *len_out)
++{
++	u64 queue[16];
++	u32 qlen[16];
++	unsigned int qn = 0, qi = 0, i;
++	bool found = false;
++	u32 *buf;
++
++	if (!job->vm)
++		return false;
++	for (i = 0; i < job->num_ibs && qn < 16; i++) {
++		queue[qn] = job->ibs[i].gpu_addr;
++		qlen[qn++] = job->ibs[i].length_dw;
++	}
++	buf = kvzalloc(HD_MAX_DW * sizeof(u32), GFP_KERNEL);
++	if (!buf)
++		return false;
++	while (qi < qn && !found) {
++		u64 va = queue[qi];
++		u32 n = min_t(u32, qlen[qi], HD_MAX_DW), got = 0, k;
++
++		qi++;
++		hd_read(job->vm, va, buf, n, &got);
++		for (k = 0; k + 3 < got; k++) {
++			u32 h = buf[k];
++
++			if ((h & 0xfffffffc) == 0xc0023f00 || (h & 0xfffffffc) == 0xc0023300) {
++				u64 b = ((u64)buf[k + 2] << 32) | buf[k + 1];
++				u32 sz = buf[k + 3] & 0xfffff;
++
++				HD(adev, "cadeia: IB 0x%llx +0x%04x -> INDIRECT_BUFFER 0x%llx (%u dw, bits_20_23=0x%x)%s", va, k, b, sz,
++				   (buf[k + 3] >> 20) & 0xf, b == want ? "  <== IB1 DO CP" : "");
++				if (b == want) {
++					*len_out = sz;
++					found = true;
++					break;
++				}
++				if (qn < 16) {
++					queue[qn] = b;
++					qlen[qn++] = sz;
++				}
++			}
++		}
++	}
++	kvfree(buf);
++	return found;
++}
++
++static void hd_job_info(struct amdgpu_device *adev, struct amdgpu_job *job, const char *what)
++{
++	u32 i;
++
++	struct amdgpu_task_info *ti = job->pasid ? amdgpu_vm_get_task_info_pasid(adev, job->pasid) : NULL;
++
++	HD(adev, "%s: anel=%s vmid=%u pasid=%u processo=%s pid=%d num_ibs=%u vm=%px", what, job->base.sched->name,
++	   job->vmid, job->pasid, ti ? ti->task.comm : "?", ti ? ti->task.pid : -1, job->num_ibs, job->vm);
++	if (ti)
++		amdgpu_vm_put_task_info(ti);
++	for (i = 0; i < job->num_ibs; i++)
++		HD(adev, "%s:   ib[%u] va=0x%llx tamanho=%u dw flags=0x%x", what, i, job->ibs[i].gpu_addr,
++		   job->ibs[i].length_dw, job->ibs[i].flags);
++}
++
++static void amdgpu_hangdiag(struct amdgpu_device *adev, struct amdgpu_job *job)
++{
++	struct drm_gpu_scheduler *sched = job->base.sched;
++	struct drm_sched_job *sj;
++	u32 ib1_lo = 0, ib1_hi = 0, ib1_sz = 0, ib2_lo = 0, ib2_hi = 0, ib2_sz = 0, i;
++	u64 ib1 = 0, ib2 = 0;
++
++	hd_ev = atomic_inc_return(&hd_event);
++	hd_vmid = job->vmid;
++	HD(adev, "===== INICIO do diagnostico do timeout (job do anel %s) =====", sched->name);
++	hd_rings(adev);
++	hd_job_info(adev, job, "job_travado");
++
++	/* todos os jobs pendentes do mesmo scheduler (o primeiro e o que estourou o timeout) */
++	spin_lock(&sched->job_list_lock);
++	i = 0;
++	list_for_each_entry(sj, &sched->pending_list, list) {
++		struct amdgpu_job *pj = to_amdgpu_job(sj);
++
++		HD(adev, "pendente[%u]: fence_seq=%llu num_ibs=%u vmid=%u pasid=%u ib0=0x%llx/%udw", i++,
++		   sj->s_fence ? (u64)sj->s_fence->finished.seqno : 0, pj->num_ibs, pj->vmid, pj->pasid,
++		   pj->num_ibs ? pj->ibs[0].gpu_addr : 0, pj->num_ibs ? pj->ibs[0].length_dw : 0);
++	}
++	spin_unlock(&sched->job_list_lock);
++
++	if (adev->family == AMDGPU_FAMILY_CI || adev->family == AMDGPU_FAMILY_KV) {
++		struct amdgpu_ring *gring = to_amdgpu_ring(sched);
++		u32 rlen = 0, rvmid = 0;
++
++		ib1_lo = RREG32(mmCP_IB1_BASE_LO); ib1_hi = RREG32(mmCP_IB1_BASE_HI); ib1_sz = RREG32(mmCP_IB1_BUFSZ);
++		ib2_lo = RREG32(mmCP_IB2_BASE_LO); ib2_hi = RREG32(mmCP_IB2_BASE_HI); ib2_sz = RREG32(mmCP_IB2_BUFSZ);
++		ib1 = ((u64)ib1_hi << 32) | ib1_lo;
++		ib2 = ((u64)ib2_hi << 32) | ib2_lo;
++		HD(adev, "CP: IB1 base=0x%llx restante=%u dw | IB2 base=0x%llx restante=%u dw | RPTR=0x%x WPTR=0x%x", ib1,
++		   ib1_sz & 0xfffff, ib2, ib2_sz & 0xfffff, RREG32(mmCP_RB0_RPTR), RREG32(mmCP_RB0_WPTR));
++		hd_cp_sample(adev);
++		hd_regs_more(adev);
++		hd_ring_hex(adev, gring, RREG32(mmCP_RB0_RPTR));
++		/* dono e conteudo da memoria que o fetcher do CP esta lendo (IB1/IB2), procurando em todas as VMs */
++		hd_vm_regs(adev);
++		hd_owner(adev, ib1, "CP_IB1", (ib1_sz & 0xfffff) ? min_t(u32, ib1_sz & 0xfffff, HD_MAX_DW) : 1024, job->vm);
++		hd_owner(adev, ib2, "CP_IB2", (ib2_sz & 0xfffff) ? min_t(u32, ib2_sz & 0xfffff, HD_MAX_DW) : 1024, job->vm);
++
++		/* o IB1 do CP pode pertencer a OUTRO job/processo: acha-o no ring, deduz vmid -> pasid -> VM e le por la */
++		if (hd_ring_find_ib(adev, gring, ib1, &rlen, &rvmid)) {
++			u32 pasid = adev->vm_manager.id_mgr[AMDGPU_GFXHUB(0)].ids[rvmid & 0xf].pasid;
++			struct amdgpu_vm *cvm;
++			unsigned long xaflags;
++			u32 rem = ib1_sz & 0xfffff;
++
++			xa_lock_irqsave(&adev->vm_manager.pasids, xaflags);
++			cvm = xa_load(&adev->vm_manager.pasids, pasid);
++			xa_unlock_irqrestore(&adev->vm_manager.pasids, xaflags);
++
++			HD(adev, "IB1 do CP achado no ring: tamanho=%u dw vmid=%u => pasid=%u vm=%px; restante=%u => consumiu %u dw",
++			   rlen, rvmid, pasid, cvm, rem, rem <= rlen ? rlen - rem : 0);
++			if (cvm)
++				hd_ib(adev, cvm, "cp_ib1_real", ib1, rlen, rem && rem <= rlen ? rlen - rem : ~0u);
++		} else {
++			HD(adev, "IB1 do CP (0x%llx) NAO encontrado no ring do kernel", ib1);
++		}
++	}
++
++	for (i = 0; job->vm && i < job->num_ibs; i++) {
++		u64 va = job->ibs[i].gpu_addr;
++		u32 len = job->ibs[i].length_dw, stop = ~0u;
++		char tag[24];
++
++		/* o IB onde o CP esta: base igual a CP_IB1_BASE; ja consumiu (tamanho - restante) dwords */
++		if (ib1 && va == ib1 && (ib1_sz & 0xfffff) && (ib1_sz & 0xfffff) <= len) {
++			stop = len - (ib1_sz & 0xfffff);
++			HD(adev, "ib[%u] (va=0x%llx) E O IB1 DO CP: consumiu %u de %u dw (parou no dword %u)", i, va, stop, len, stop);
++		}
++		scnprintf(tag, sizeof(tag), "ib%u", i);
++		hd_ib(adev, job->vm, tag, va, len, stop);
++	}
++
++	/* IB do CP que nao e nenhum IB do job (ex.: job travado e outro): tenta ler pela VM do job mesmo assim */
++	if (job->vm && ib1) {
++		bool in_job = false;
++
++		for (i = 0; i < job->num_ibs; i++)
++			in_job |= job->ibs[i].gpu_addr == ib1;
++		if (!in_job) {
++			HD(adev, "CP IB1=0x%llx NAO esta nos IBs do job travado; lendo 4096 dw pela VM do job", ib1);
++			hd_ib(adev, job->vm, "cp_ib1", ib1, 4096, ~0u);
++		}
++	}
++	if (job->vm && ib2 && (ib2_sz & 0xfffff))
++		hd_ib(adev, job->vm, "cp_ib2", ib2, 2048, ~0u);
++
++	/* IB1 do CP encadeado a partir dos IBs do job: tamanho real => dword exato do fetch parado => memoria desse ponto */
++	if (job->vm && ib1) {
++		u32 clen = 0, rem = ib1_sz & 0xfffff;
++
++		if (hd_chain_find(adev, job, ib1, &clen) && rem <= clen) {
++			u32 stop = clen - rem;
++
++			HD(adev, "IB1 do CP e ENCADEADO: tamanho=%u dw restante=%u => FETCH PARADO no dword 0x%x (va=0x%llx)", clen,
++			   rem, stop, ib1 + (u64)stop * 4);
++			hd_vaddr(adev, job->vm, ib1 + (u64)stop * 4, "FETCH_PARADO");
++			hd_vaddr(adev, job->vm, ib1, "inicio_IB1");
++			hd_ib(adev, job->vm, "cp_ib1_cadeia", ib1, clen, stop);
++		} else {
++			HD(adev, "IB1 do CP 0x%llx nao achado na cadeia dos IBs do job (restante=%u)", ib1, rem);
++			hd_vaddr(adev, job->vm, ib1, "inicio_IB1");
++		}
++	}
++
++	HD(adev, "===== FIM do diagnostico do timeout =====");
++}
+ 
+ static void amdgpu_job_do_core_dump(struct amdgpu_device *adev,
+ 				    struct amdgpu_job *job)
+ {
+ 	int i;
+ 
++	amdgpu_hangdiag(adev, job);
++
+ 	dev_info(adev->dev, "Dumping IP State\n");
+ 	for (i = 0; i < adev->num_ip_blocks; i++)
+ 		if (adev->ip_blocks[i].version->funcs->dump_ip_state)
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
+index 5a191c6e5..ce8da30f7 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
+@@ -5748,6 +5748,43 @@ static void gfx7_diag_read_deep(struct amdgpu_device *adev, struct gfx7_diag_dee
+ 	d->valid = true;
+ }
+ 
++/*
++ * Registradores extras do CP lidos no timeout (somente leitura): o que cada engine (PFP/ME/CE) estava
++ * processando (HEADER_DUMP), estado das filas internas (ROQ/MEQ/CSF), IBs do constant engine e o timeout
++ * do WAIT_REG_MEM. Tudo vai para o dmesg com o prefixo "gfx7 diag+".
++ */
++static void gfx7_diag_extra(struct amdgpu_device *adev)
++{
++	static const struct {
++		const char *name;
++		u32 reg;
++	} regs[] = {
++#define GFX7_DIAG_R(x) { #x, mm##x }
++		GFX7_DIAG_R(CP_PFP_HEADER_DUMP), GFX7_DIAG_R(CP_ME_HEADER_DUMP), GFX7_DIAG_R(CP_CE_HEADER_DUMP),
++		GFX7_DIAG_R(CP_CSF_STAT), GFX7_DIAG_R(CP_CSF_CNTL), GFX7_DIAG_R(CP_BUSY_STAT), GFX7_DIAG_R(CP_ME_CNTL),
++		GFX7_DIAG_R(CP_RB0_BASE), GFX7_DIAG_R(CP_RB0_CNTL), GFX7_DIAG_R(CP_ROQ_RB_STAT),
++		GFX7_DIAG_R(CP_ROQ_IB1_STAT), GFX7_DIAG_R(CP_ROQ_IB2_STAT), GFX7_DIAG_R(CP_MEQ_STAT),
++		GFX7_DIAG_R(CP_WAIT_REG_MEM_TIMEOUT), GFX7_DIAG_R(CP_CPF_DEBUG), GFX7_DIAG_R(CP_INT_STATUS_RING0),
++		GFX7_DIAG_R(GRBM_DEBUG), GFX7_DIAG_R(CP_IB1_OFFSET), GFX7_DIAG_R(CP_IB2_OFFSET),
++		GFX7_DIAG_R(CP_CE_IB1_BASE_LO), GFX7_DIAG_R(CP_CE_IB1_BASE_HI), GFX7_DIAG_R(CP_CE_IB1_BUFSZ),
++		GFX7_DIAG_R(CP_CE_IB2_BASE_LO), GFX7_DIAG_R(CP_CE_IB2_BUFSZ),
++		GFX7_DIAG_R(CP_ECC_FIRSTOCCURRENCE),
++#undef GFX7_DIAG_R
++	};
++	static atomic_t seq = ATOMIC_INIT(0);
++	unsigned int i;
++
++	/* cada linha: numero de sequencia (ordem de leitura) + ktime em ns desde o boot */
++	dev_err(adev->dev, "gfx7 diag+ BEGIN t=%llu\n", ktime_get_ns());
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		u32 v = RREG32(regs[i].reg);
++
++		dev_err(adev->dev, "gfx7 diag+ #%03d t=%llu: %s [0x%04x]=0x%08x\n", atomic_inc_return(&seq),
++			ktime_get_ns(), regs[i].name, regs[i].reg, v);
++	}
++	dev_err(adev->dev, "gfx7 diag+ END t=%llu\n", ktime_get_ns());
++}
++
+ static void gfx_v7_0_ip_dump(struct amdgpu_ip_block *ip_block)
+ {
+ 	struct amdgpu_device *adev = ip_block->adev;
+@@ -5824,6 +5861,8 @@ static void gfx_v7_0_ip_dump(struct amdgpu_ip_block *ip_block)
+ 	mutex_unlock(&adev->grbm_idx_mutex);
+ 	st->captured = true;
+ 
++	gfx7_diag_extra(adev);
++
+ 	dev_err(adev->dev, "gfx7 diag: GRBM_STATUS=0x%08x CP_STAT=0x%08x IB1=0x%08x%08x bufsz=0x%x IB2=0x%08x%08x valid_waves=%u\n",
+ 		st->regs[0], st->regs[8], st->regs[21], st->regs[20], st->regs[22],
+ 		st->regs[25], st->regs[24], st->waves_valid);

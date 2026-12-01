@@ -1,0 +1,142 @@
+/* Nord Dark — tema rofi para o rice */
+* {
+    bg:        #2e3440ff;
+    bg-alt:    #3b4252ff;
+    bg-sel:    #434c5eff;
+    fg:        #eceff4ff;
+    fg-alt:    #a9b4c7ff;
+    fg-dim:    #8f9cadff;
+    accent:    #88c0d0ff;
+    accent-2:  #5e81acff;
+    border:    #4c566aff;
+    danger:    #bf616aff;
+    font:      "JetBrainsMono NFM 12";
+    transparent: #00000000;
+}
+
+window {
+    width:              620px;
+    border:             2px;
+    border-color:       @border;
+    border-radius:      12px;
+    background-color:   @bg;
+    padding:            14px;
+}
+
+mainbox {
+    children:           [inputbar, listview];
+    spacing:            10px;
+    background-color:   @transparent;
+}
+
+inputbar {
+    children:           [prompt, entry];
+    padding:            10px 14px;
+    border:             1px;
+    border-color:       @border;
+    border-radius:      8px;
+    background-color:   @bg-alt;
+    text-color:         @fg;
+}
+
+prompt {
+    background-color:   @transparent;
+    text-color:         @accent;
+    padding:            0 10px 0 0;
+}
+
+entry {
+    background-color:   @transparent;
+    text-color:         @fg;
+    placeholder:        "Buscar...";
+    placeholder-color:  @fg-dim;
+    cursor:             text;
+}
+
+listview {
+    lines:              10;
+    columns:            1;
+    spacing:            4px;
+    padding:            6px 0 0 0;
+    background-color:   @bg;
+    scrollbar:          true;
+    fixed-height:       false;
+}
+
+element {
+    padding:            9px 12px;
+    border-radius:      8px;
+    background-color:   @transparent;
+    text-color:         @fg;
+}
+
+element normal.normal {
+    background-color:   @transparent;
+    text-color:         @fg;
+}
+
+element alternate.normal {
+    background-color:   @transparent;
+    text-color:         @fg;
+}
+
+element selected.normal {
+    background-color:   @accent;
+    text-color:         @bg;
+}
+
+element selected.active {
+    background-color:   @accent;
+    text-color:         @bg;
+}
+
+element urgent.normal,
+element selected.urgent {
+    background-color:   @danger;
+    text-color:         @fg;
+}
+
+element-icon {
+    size:               28px;
+    background-color:   @transparent;
+}
+
+element-text {
+    background-color:   @transparent;
+    text-color:         inherit;
+    vertical-align:     0.5;
+}
+
+scrollbar {
+    width:              6px;
+    border-radius:      3px;
+    background-color:   @bg-alt;
+    handle-width:       6px;
+    handle-color:       @accent-2;
+}
+
+scrollbar selected {
+    background-color:   @accent;
+}
+
+mode-switcher {
+    background-color:   @transparent;
+    spacing:            8px;
+}
+
+button {
+    padding:            8px 14px;
+    border-radius:      6px;
+    background-color:   @bg-alt;
+    text-color:         @fg-alt;
+}
+
+button selected {
+    background-color:   @accent;
+    text-color:         @bg;
+}
+
+textbox {
+    background-color:   @transparent;
+    text-color:         @fg;
+}

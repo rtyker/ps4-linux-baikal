@@ -1,0 +1,26 @@
+#!/bin/sh
+# Openbox autostart for the PS4 Baikal session (started by ps4-session.service -> startx).
+# Order: input/screen -> settings -> wallpaper -> panel -> tray applets -> Steam.
+
+# Never blank the screen or enter DPMS (the HDMI bridge does not come back reliably).
+xset s off s noblank -dpms &
+
+# Brazilian ABNT2 keyboard.
+setxkbmap -model abnt2 -layout br -variant abnt2
+
+# GTK theme/icons/font for apps that read XSettings.
+xsettingsd -c "$HOME/.config/xsettingsd/xsettingsd.conf" &
+
+# Wallpaper.
+feh --no-fehbg --bg-fill /usr/share/backgrounds/ps4-baikal/ps4-baikal-cyberpunk.png &
+
+# Panel (taskbar, tray, clock).
+tint2 &
+
+# Notifications and tray applets.
+(sleep 2 && dunst -config "$HOME/.config/dunst/dunstrc") &
+(sleep 2 && volumeicon) &
+(sleep 2 && blueman-applet) &
+
+# Steam opens with the session. Create ~/.no-steam-autostart to skip it.
+[ -e "$HOME/.no-steam-autostart" ] || steam -silent &

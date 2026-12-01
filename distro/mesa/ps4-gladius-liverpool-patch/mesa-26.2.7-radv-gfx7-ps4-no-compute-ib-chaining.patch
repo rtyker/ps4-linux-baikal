@@ -1,0 +1,19 @@
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -290,8 +290,15 @@
+    cs->ws = radv_amdgpu_winsys(ws);
+    radv_amdgpu_init_cs(cs, ip_type);
+ 
++   /* PS4 (Liverpool 0x9920-0x9923, Gladius 0x9924): the MEC firmware fetches a chained
++    * INDIRECT_BUFFER with the VMID field of the packet, which RADV leaves at 0, so the
++    * compute queue hangs at the first chained IB. Don't chain IBs on compute queues there.
++    */
++   const bool ps4_gfx7 = cs->ws->info.pci_id >= 0x9920 && cs->ws->info.pci_id <= 0x9924;
++
+    cs->chain_ib = cs->ws->chain_ib && (ip_type == AMD_IP_GFX || ip_type == AMD_IP_COMPUTE) &&
+-                  !(is_secondary && !cs->ws->info.can_chain_ib2);
++                  !(is_secondary && !cs->ws->info.can_chain_ib2) &&
++                  !(ip_type == AMD_IP_COMPUTE && ps4_gfx7);
+ 
+    VkResult result = radv_amdgpu_cs_get_new_ib(&cs->base, ib_size);
+    if (result != VK_SUCCESS) {

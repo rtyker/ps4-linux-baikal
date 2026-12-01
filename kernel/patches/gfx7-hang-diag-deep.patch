@@ -1,0 +1,180 @@
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
+@@ -5660,12 +5660,60 @@
+ 	GFX7_DIAG_REG(PA_SC_RASTER_CONFIG_1),
+ 	GFX7_DIAG_REG(CC_GC_SHADER_ARRAY_CONFIG),
+ 	GFX7_DIAG_REG(GC_USER_SHADER_ARRAY_CONFIG),
++	/* appended later: keep the indexes used by the dmesg summary above */
++	GFX7_DIAG_REG(VM_L2_STATUS),
++	GFX7_DIAG_REG(VM_L2_CNTL),
++	GFX7_DIAG_REG(VM_L2_CNTL2),
++	GFX7_DIAG_REG(SQ_CONFIG),
++	GFX7_DIAG_REG(SPI_CONFIG_CNTL),
++	GFX7_DIAG_REG(TCC_CTRL),
++};
++
++/*
++ * Registers that are per shader engine / shader array. They are read with
++ * GRBM_GFX_INDEX selecting each SE/SH (the global read above is a broadcast
++ * and says nothing about a given SE).
++ */
++#define GFX7_DIAG_MAX_SE	4
++#define GFX7_DIAG_MAX_SH	2
++static const struct {
++	const char *name;
++	u32 reg;
++} gfx7_diag_se_regs[] = {
++	GFX7_DIAG_REG(PA_SC_RASTER_CONFIG),
++	GFX7_DIAG_REG(PA_SC_RASTER_CONFIG_1),
++	GFX7_DIAG_REG(CC_GC_SHADER_ARRAY_CONFIG),
++	GFX7_DIAG_REG(GC_USER_SHADER_ARRAY_CONFIG),
++	GFX7_DIAG_REG(SPI_DEBUG_BUSY),
++	GFX7_DIAG_REG(SX_DEBUG_BUSY),
++	GFX7_DIAG_REG(TA_STATUS),
++};
++
++/*
++ * Deep dump of the first few waves: SGPRs and a few VGPRs for every lane.
++ * Used to see the address/data of the stuck FLAT store. The VGPR window in
++ * the SQ_IND_INDEX space (0x400) is the GFX8/9 value; not verified on GFX7,
++ * so it is printed as such.
++ */
++#define GFX7_DIAG_DEEP_WAVES	2
++#define GFX7_DIAG_SGPRS		16
++#define GFX7_DIAG_VGPRS		8
++#define GFX7_DIAG_LANES		64
++#define GFX7_SQIND_VGPRS_OFFSET	0x400
++
++struct gfx7_diag_deep {
++	bool valid;
++	u8 se, sh, cu, simd, wave;
++	u32 sgpr[GFX7_DIAG_SGPRS];
++	u32 vgpr[GFX7_DIAG_LANES][GFX7_DIAG_VGPRS];
+ };
+ 
+ struct gfx7_diag_state {
+ 	bool captured;
+ 	struct timespec64 time;
+ 	u32 regs[ARRAY_SIZE(gfx7_diag_regs)];
++	u32 se_regs[GFX7_DIAG_MAX_SE][GFX7_DIAG_MAX_SH][ARRAY_SIZE(gfx7_diag_se_regs)];
++	struct gfx7_diag_deep deep[GFX7_DIAG_DEEP_WAVES];
+ 	unsigned int num_waves;
+ 	unsigned int waves_valid;	/* found; may exceed stored */
+ 	bool grbm_busy;			/* could not take grbm_idx_mutex */
+@@ -5680,6 +5728,26 @@
+ 	gfx7_diag = NULL;
+ }
+ 
++/* Caller holds grbm_idx_mutex and already selected se/sh/cu. */
++static void gfx7_diag_read_deep(struct amdgpu_device *adev, struct gfx7_diag_deep *d,
++				unsigned int se, unsigned int sh, unsigned int cu,
++				unsigned int simd, unsigned int wave)
++{
++	unsigned int lane;
++
++	d->se = se;
++	d->sh = sh;
++	d->cu = cu;
++	d->simd = simd;
++	d->wave = wave;
++	wave_read_regs(adev, simd, wave, 0, SQIND_WAVE_SGPRS_OFFSET,
++		       GFX7_DIAG_SGPRS, d->sgpr);
++	for (lane = 0; lane < GFX7_DIAG_LANES; lane++)
++		wave_read_regs(adev, simd, wave, lane, GFX7_SQIND_VGPRS_OFFSET,
++			       GFX7_DIAG_VGPRS, d->vgpr[lane]);
++	d->valid = true;
++}
++
+ static void gfx_v7_0_ip_dump(struct amdgpu_ip_block *ip_block)
+ {
+ 	struct amdgpu_device *adev = ip_block->adev;
+@@ -5708,6 +5776,12 @@
+ 	for (sh = 0; sh < adev->gfx.config.max_sh_per_se; sh++) {
+ 		u32 mask = adev->gfx.cu_info.bitmap[0][se][sh];
+ 
++		if (se < GFX7_DIAG_MAX_SE && sh < GFX7_DIAG_MAX_SH) {
++			amdgpu_gfx_select_se_sh(adev, se, sh, 0xFFFFFFFF, 0);
++			for (i = 0; i < ARRAY_SIZE(gfx7_diag_se_regs); i++)
++				st->se_regs[se][sh][i] = RREG32(gfx7_diag_se_regs[i].reg);
++		}
++
+ 		for (cu = 0; cu < adev->gfx.config.max_cu_per_sh; cu++) {
+ 			if (mask && !(mask & BIT(cu)))
+ 				continue; /* CU fused off */
+@@ -5737,6 +5811,10 @@
+ 				w->simd = simd;
+ 				w->wave = wave;
+ 				memcpy(w->d, tmp, min_t(size_t, n, GFX7_DIAG_WAVE_FIELDS) * sizeof(u32));
++
++				if (st->num_waves <= GFX7_DIAG_DEEP_WAVES)
++					gfx7_diag_read_deep(adev, &st->deep[st->num_waves - 1],
++							    se, sh, cu, simd, wave);
+ 			}
+ 			}
+ 		}
+@@ -5758,6 +5836,31 @@
+ 			w->d[3], w->d[2], w->d[6], w->d[7], w->d[8],
+ 			w->d[5], w->d[4], w->d[11]);
+ 	}
++
++	for (se = 0; se < GFX7_DIAG_MAX_SE && se < adev->gfx.config.max_shader_engines; se++)
++		for (sh = 0; sh < GFX7_DIAG_MAX_SH && sh < adev->gfx.config.max_sh_per_se; sh++)
++			for (i = 0; i < ARRAY_SIZE(gfx7_diag_se_regs); i++)
++				dev_err(adev->dev, "gfx7 diag: se%u sh%u %s=0x%08x\n", se, sh,
++					gfx7_diag_se_regs[i].name, st->se_regs[se][sh][i]);
++
++	for (i = 0; i < GFX7_DIAG_DEEP_WAVES; i++) {
++		struct gfx7_diag_deep *d = &st->deep[i];
++		unsigned int l;
++
++		if (!d->valid)
++			continue;
++		dev_err(adev->dev, "gfx7 diag: deep wave%u se%u sh%u cu%u simd%u w%u SGPR s0-s15:", i,
++			d->se, d->sh, d->cu, d->simd, d->wave);
++		for (l = 0; l < GFX7_DIAG_SGPRS; l += 4)
++			dev_err(adev->dev, "gfx7 diag:   s%u: %08x %08x %08x %08x\n", l,
++				d->sgpr[l], d->sgpr[l + 1], d->sgpr[l + 2], d->sgpr[l + 3]);
++		/* VGPR window 0x400 is unverified on GFX7: treat values with care */
++		for (l = 0; l < GFX7_DIAG_LANES; l++)
++			dev_err(adev->dev,
++				"gfx7 diag:   lane%02u v0=%08x v1=%08x v2=%08x v3=%08x v4=%08x v5=%08x v6=%08x v7=%08x\n",
++				l, d->vgpr[l][0], d->vgpr[l][1], d->vgpr[l][2], d->vgpr[l][3],
++				d->vgpr[l][4], d->vgpr[l][5], d->vgpr[l][6], d->vgpr[l][7]);
++	}
+ }
+ 
+ static void gfx_v7_0_ip_print(struct amdgpu_ip_block *ip_block, struct drm_printer *p)
+@@ -5779,6 +5882,33 @@
+ 		drm_printf(p, "waves: NOT captured (grbm_idx_mutex busy)\n");
+ 		return;
+ 	}
++
++	{
++		unsigned int se, sh, l;
++
++		for (se = 0; se < GFX7_DIAG_MAX_SE; se++)
++			for (sh = 0; sh < GFX7_DIAG_MAX_SH; sh++)
++				for (i = 0; i < ARRAY_SIZE(gfx7_diag_se_regs); i++)
++					if (st->se_regs[se][sh][i] || i < 4)
++						drm_printf(p, "se%u sh%u %s: 0x%08x\n", se, sh,
++							   gfx7_diag_se_regs[i].name,
++							   st->se_regs[se][sh][i]);
++
++		for (i = 0; i < GFX7_DIAG_DEEP_WAVES; i++) {
++			struct gfx7_diag_deep *d = &st->deep[i];
++
++			if (!d->valid)
++				continue;
++			drm_printf(p, "deep wave%u se%u sh%u cu%u simd%u w%u (VGPR window unverified on GFX7)\n",
++				   i, d->se, d->sh, d->cu, d->simd, d->wave);
++			for (l = 0; l < GFX7_DIAG_SGPRS; l++)
++				drm_printf(p, "  s%u=0x%08x\n", l, d->sgpr[l]);
++			for (l = 0; l < GFX7_DIAG_LANES; l++)
++				drm_printf(p, "  lane%02u v0..v7: %08x %08x %08x %08x %08x %08x %08x %08x\n", l,
++					   d->vgpr[l][0], d->vgpr[l][1], d->vgpr[l][2], d->vgpr[l][3],
++					   d->vgpr[l][4], d->vgpr[l][5], d->vgpr[l][6], d->vgpr[l][7]);
++		}
++	}
+ 	drm_printf(p, "waves: %u valid, %u stored%s\n", st->waves_valid, st->num_waves,
+ 		   st->waves_valid > st->num_waves ? " (TRUNCATED)" : "");
+ 	for (i = 0; i < st->num_waves; i++) {

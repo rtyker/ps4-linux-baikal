@@ -1,0 +1,56 @@
+--- a/src/gallium/drivers/radeonsi/si_clear.c
++++ b/src/gallium/drivers/radeonsi/si_clear.c
+@@ -644,6 +644,13 @@
+          if (sctx->family == CHIP_STONEY)
+             continue;
+ 
++         /* PS4 Pro (Gladius) in Neo mode (4 SE): the CB addresses CMASK
++          * differently (half of the 8x8 blocks are lost on targets > 512 px),
++          * so CMASK fast clear is disabled there.
++          */
++         if (sctx->family == CHIP_GLADIUS && sctx->screen->info.max_se == 4)
++            continue;
++
+          /* Disable fast clear if tex is encrypted */
+          if (tex->buffer.flags & RADEON_FLAG_ENCRYPTED)
+             continue;
+--- a/src/gallium/drivers/radeonsi/si_texture.c
++++ b/src/gallium/drivers/radeonsi/si_texture.c
+@@ -1252,7 +1252,9 @@
+    } else {
+       if (tex->surface.cmask_offset) {
+          assert(sscreen->info.gfx_level < GFX11);
+-         tex->cb_color_info |= S_028C70_FAST_CLEAR(1);
++         /* No CMASK fast clear on Gladius in Neo mode (see si_clear.c). */
++         if (!(sscreen->info.family == CHIP_GLADIUS && sscreen->info.max_se == 4))
++            tex->cb_color_info |= S_028C70_FAST_CLEAR(1);
+          tex->cmask_buffer = &tex->buffer;
+       }
+    }
+--- a/src/amd/vulkan/radv_image.c
++++ b/src/amd/vulkan/radv_image.c
+@@ -977,6 +977,12 @@
+       if (!radv_image_has_dcc(image) && pdev->info.family == CHIP_STONEY)
+          return false;
+ 
++      /* PS4 Pro (Gladius) in Neo mode (4 SE): the CB addresses CMASK
++       * differently (half of the 8x8 blocks are lost on targets > 512 px).
++       */
++      if (!radv_image_has_dcc(image) && pdev->info.family == CHIP_GLADIUS && pdev->info.max_se == 4)
++         return false;
++
+       /* Fast-clears with CMASK aren't supported for 128-bit formats. */
+       if (radv_image_has_cmask(image) && vk_format_get_blocksizebits(image->vk.format) > 64)
+          return false;
+--- a/src/amd/vulkan/radv_image_view.c
++++ b/src/amd/vulkan/radv_image_view.c
+@@ -547,7 +547,8 @@
+       .num_samples = iview->image->vk.samples,
+       .fmask_enabled = radv_image_has_fmask(iview->image),
+       .cmask_enabled = radv_image_has_cmask(iview->image),
+-      .fast_clear_enabled = !(instance->debug_flags & RADV_DEBUG_NO_FAST_CLEARS),
++      .fast_clear_enabled = !(instance->debug_flags & RADV_DEBUG_NO_FAST_CLEARS) &&
++                            !(pdev->info.family == CHIP_GLADIUS && pdev->info.max_se == 4),
+       .tc_compat_cmask_enabled = radv_image_is_tc_compat_cmask(iview->image),
+       .dcc_enabled = radv_dcc_enabled(iview->image, iview->vk.base_mip_level) &&
+                      (pdev->info.gfx_level >= GFX11 || !iview->disable_dcc_mrt),

@@ -1,0 +1,34 @@
+[Unit]
+Description=PS4 Baikal graphical session (auto-login of ps4 into X + Openbox on tty7)
+# A real logind session on seat0 gives the ps4 user uaccess to controllers, uinput and sound.
+After=systemd-user-sessions.service systemd-logind.service bluetooth.service
+Wants=systemd-logind.service
+Conflicts=getty@tty7.service
+
+[Service]
+User=ps4
+PAMName=login
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty7
+UtmpMode=user
+WorkingDirectory=~
+ExecStartPre=+/usr/bin/chvt 7
+# Call /usr/lib/Xorg directly: the setuid Xorg.wrap makes glibc drop LD_LIBRARY_PATH, so X would load the
+# stock libgbm with the patched Mesa backend (gbm_create_device fails, no glamor/DRI3). With the logind
+# session X runs rootless as ps4.
+# The login PAM stack grants an ambient CAP_WAKE_ALARM; Steam's bwrap refuses to run with any capability
+# ("Unexpected capabilities but not setuid" -> "Steam now requires user namespaces"), so drop it here.
+ExecStart=/usr/bin/setpriv --inh-caps=-all --ambient-caps=-all -- /usr/bin/startx -- /usr/lib/Xorg vt7 -keeptty -nolisten tcp
+Restart=on-failure
+RestartSec=3
+
+[Install]
+# multi-user.target (not graphical.target) because the PS4 bootargs force systemd.unit=multi-user.target.
+WantedBy=multi-user.target
+Alias=display-manager.service

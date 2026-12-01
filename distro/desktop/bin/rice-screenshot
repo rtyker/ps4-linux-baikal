@@ -1,0 +1,13 @@
+#!/bin/sh
+# Screenshot: tenta região (scrot -s), senão tela inteira.
+DIR="$HOME/Pictures/screenshots"
+mkdir -p "$DIR"
+FILE="$DIR/$(date +%Y-%m-%d_%H-%M-%S).png"
+
+if scrot -s "$FILE" 2>/dev/null; then
+    notify-send -i camera-photo "Screenshot" "Salvo: $FILE"
+elif scrot "$FILE" 2>/dev/null; then
+    notify-send -i camera-photo "Screenshot" "Salvo: $FILE"
+else
+    notify-send -u critical "Screenshot" "Falha ao capturar"
+fi

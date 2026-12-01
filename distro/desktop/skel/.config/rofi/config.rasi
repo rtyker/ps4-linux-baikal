@@ -1,0 +1,12 @@
+@theme "nord"
+
+configuration {
+    font:                   "JetBrainsMono NFM 12";
+    show-icons:             true;
+    icon-theme:             "Papirus-Dark";
+    drun-display-format:    "{name}";
+    display-drun:           "  Apps  ";
+    display-run:            "  Exec  ";
+    display-window:         "  Win  ";
+    window-dragging:        true;
+}

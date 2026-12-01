@@ -1,0 +1,96 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_connectors.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_connectors.c
+index a46a7a445..e1a880b15 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_connectors.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_connectors.c
+@@ -46,6 +46,11 @@ void amdgpu_connector_hotplug(struct drm_connector *connector)
+ 	struct amdgpu_device *adev = drm_to_adev(dev);
+ 	struct amdgpu_connector *amdgpu_connector = to_amdgpu_connector(connector);
+ 
++	pr_info("PS4HPD: connector_hotplug %s type=%d hpd_pin=%d dpms=%d status=%d polled=0x%x\n",
++		connector->name, connector->connector_type,
++		amdgpu_connector->hpd.hpd, connector->dpms, connector->status,
++		connector->polled);
++
+ 	/* bail if the connector does not have hpd pin, e.g.,
+ 	 * VGA, TV, etc.
+ 	 */
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
+index bef9dce2e..89f9d48a2 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
+@@ -73,6 +73,7 @@ void amdgpu_display_hotplug_work_func(struct work_struct *work)
+ 	struct drm_connector *connector;
+ 	struct drm_connector_list_iter iter;
+ 
++	pr_info("PS4HPD: hotplug_work_func\n");
+ 	mutex_lock(&mode_config->mutex);
+ 	drm_connector_list_iter_begin(dev, &iter);
+ 	drm_for_each_connector_iter(connector, &iter)
+diff --git a/drivers/gpu/drm/amd/amdgpu/atombios_dp.c b/drivers/gpu/drm/amd/amdgpu/atombios_dp.c
+index b29d7411e..6d3142631 100644
+--- a/drivers/gpu/drm/amd/amdgpu/atombios_dp.c
++++ b/drivers/gpu/drm/amd/amdgpu/atombios_dp.c
+@@ -793,8 +793,16 @@ void amdgpu_atombios_dp_link_train(struct drm_encoder *encoder,
+ 	struct amdgpu_connector *amdgpu_connector;
+ 	struct amdgpu_connector_atom_dig *dig_connector;
+ 	struct amdgpu_atombios_dp_link_train_info dp_info;
++	static unsigned long ps4hpd_last;
+ 	u8 tmp;
+ 
++	/* one stack dump per burst: who calls the link training? */
++	if (time_after(jiffies, ps4hpd_last + HZ)) {
++		pr_info("PS4HPD: link_train called, caller stack follows\n");
++		dump_stack();
++	}
++	ps4hpd_last = jiffies;
++
+ 	if (!amdgpu_encoder->enc_priv)
+ 		return;
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/dce_v8_0.c b/drivers/gpu/drm/amd/amdgpu/dce_v8_0.c
+index 5796b3472..671b0de9e 100644
+--- a/drivers/gpu/drm/amd/amdgpu/dce_v8_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/dce_v8_0.c
+@@ -237,6 +237,9 @@ static bool dce_v8_0_hpd_sense(struct amdgpu_device *adev,
+ 	    DC_HPD1_INT_STATUS__DC_HPD1_SENSE_MASK)
+ 		connected = true;
+ 
++	pr_info("PS4HPD: hpd_sense hpd=%d int_status=0x%08x -> %d\n", hpd,
++		RREG32(mmDC_HPD1_INT_STATUS + hpd_offsets[hpd]), connected);
++
+ 	return connected;
+ }
+ 
+@@ -3252,6 +3255,9 @@ static int dce_v8_0_hpd_irq(struct amdgpu_device *adev,
+ 	disp_int = RREG32(interrupt_status_offsets[hpd].reg);
+ 	mask = interrupt_status_offsets[hpd].hpd;
+ 
++	pr_info("PS4HPD: hpd_irq hpd=%d disp_int=0x%08x mask=0x%08x\n", hpd,
++		disp_int, mask);
++
+ 	if (disp_int & mask) {
+ 		dce_v8_0_hpd_int_ack(adev, hpd);
+ 		schedule_delayed_work(&adev->hotplug_work, 0);
+diff --git a/drivers/gpu/drm/amd/amdgpu/ps4_bridge.c b/drivers/gpu/drm/amd/amdgpu/ps4_bridge.c
+index 88815def0..252e0a510 100644
+--- a/drivers/gpu/drm/amd/amdgpu/ps4_bridge.c
++++ b/drivers/gpu/drm/amd/amdgpu/ps4_bridge.c
+@@ -966,6 +966,7 @@ int ps4_bridge_get_modes(struct drm_connector *connector)
+ 	int dpcd_ret = -ENODEV;
+ 	int count = 0;
+ 
++	pr_info("PS4HPD: ps4_bridge_get_modes\n");
+ 	DRM_DEBUG_KMS("ps4_bridge_get_modes\n");
+ 
+ 	kfree(amdgpu_connector->edid);
+@@ -1106,6 +1107,10 @@ enum drm_connector_status ps4_bridge_detect(struct drm_connector *connector,
+ 	struct amdgpu_connector_atom_dig *dig_connector = amdgpu_connector->con_priv;
+ 	int dpcd_ret = -ENODEV;
+ 
++	pr_info("PS4HPD: ps4_bridge_detect force=%d status=%d polled=0x%x hpd_pin=%d\n",
++		force, connector->status, connector->polled,
++		amdgpu_connector->hpd.hpd);
++
+ 	if (!mn_bridge)
+ 		return connector_status_disconnected;
+ 

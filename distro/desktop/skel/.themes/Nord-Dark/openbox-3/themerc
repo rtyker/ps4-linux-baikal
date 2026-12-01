@@ -1,0 +1,92 @@
+!# Nord-Dark — tema Openbox 3 (rice "Nord Modern")
+!# Paleta Nord: #2E3440 #3B4252 #434C5E #4C566A #D8DEE9 #E5E9F0 #ECEFF4 #88C0D0 #81A1C1 #5E81AC
+
+*.font: shadow=n
+
+border.width: 1
+padding.width: 4
+padding.height: 3
+window.handle.width: 0
+window.client.padding.width: 0
+window.client.padding.height: 0
+*.justify: center
+
+*.bg.highlight: 0
+*.bg.shadow: 0
+
+!# ---------- Menu ----------
+menu.border.color: #4C566A
+menu.border.width: 1
+
+menu.title.bg: Flat Solid
+menu.title.bg.color: #3B4252
+menu.title.text.color: #88C0D0
+
+menu.items.bg: Flat Solid
+menu.items.bg.color: #2E3440
+menu.items.text.color: #D8DEE9
+menu.items.disabled.text.color: #616E88
+
+menu.items.active.bg: Flat Solid
+menu.items.active.bg.color: #434C5E
+menu.items.active.text.color: #ECEFF4
+
+menu.separator.width: 1
+menu.separator.padding.width: 0
+menu.separator.padding.height: 3
+menu.separator.color: #4C566A
+
+!# ---------- Handle / grip ----------
+window.*.handle.bg: Flat Solid
+window.*.handle.bg.color: #2E3440
+window.*.grip.bg: Flat Solid
+window.*.grip.bg.color: #2E3440
+
+!# ---------- Bordas ----------
+window.*.border.color: #4C566A
+window.active.border.color: #88C0D0
+window.active.title.separator.color: #88C0D0
+window.inactive.title.separator.color: #4C566A
+
+!# ---------- Título ----------
+*.title.bg: Flat Solid
+window.active.title.bg.color: #3B4252
+window.inactive.title.bg.color: #2E3440
+
+window.active.label.bg: Parentrelative
+window.active.label.text.color: #ECEFF4
+window.inactive.label.bg: Parentrelative
+window.inactive.label.text.color: #A9B4C7
+
+!# ---------- Botões ativos ----------
+window.active.button.*.bg: Flat Solid Border
+window.active.button.*.bg.color: #3B4252
+window.active.button.*.bg.border.color: #4C566A
+window.active.button.*.image.color: #D8DEE9
+window.active.button.hover.bg.color: #88C0D0
+window.active.button.hover.image.color: #2E3440
+window.active.button.pressed.bg.color: #5E81AC
+window.active.button.pressed.image.color: #ECEFF4
+
+!# ---------- Botões inativos ----------
+window.inactive.button.*.bg: Flat Solid Border
+window.inactive.button.*.bg.color: #2E3440
+window.inactive.button.*.bg.border.color: #4C566A
+window.inactive.button.*.image.color: #7B879C
+window.inactive.button.hover.bg.color: #4C566A
+window.inactive.button.hover.image.color: #ECEFF4
+
+!# ---------- OSD (volume, troca de desktop) ----------
+osd.border.width: 1
+osd.border.color: #88C0D0
+osd.bg: Flat Solid Border
+osd.bg.color: #2E3440
+osd.bg.border.color: #4C566A
+osd.active.label.bg: Parentrelative
+osd.active.label.text.color: #ECEFF4
+osd.inactive.label.bg: Parentrelative
+osd.inactive.label.text.color: #A9B4C7
+osd.hilight.bg: Flat Solid
+osd.hilight.bg.color: #434C5E
+osd.unhilight.bg: Flat Solid
+osd.unhilight.bg.color: #3B4252

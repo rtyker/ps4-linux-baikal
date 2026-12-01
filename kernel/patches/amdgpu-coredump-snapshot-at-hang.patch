@@ -1,0 +1,157 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_dev_coredump.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_dev_coredump.c
+index c38e7371b..645385006 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_dev_coredump.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_dev_coredump.c
+@@ -272,12 +272,16 @@ amdgpu_devcoredump_read(char *buffer, loff_t offset, size_t count,
+ 			   coredump->ring->name);
+ 	}
+ 
+-	/* Add page fault information */
+-	fault_info = &coredump->adev->vm_manager.fault_info;
+-	drm_printf(&p, "\n[%s] Page fault observed\n",
+-		   fault_info->vmhub ? "mmhub" : "gfxhub");
+-	drm_printf(&p, "Faulty page starting at address: 0x%016llx\n", fault_info->addr);
+-	drm_printf(&p, "Protection fault status register: 0x%x\n\n", fault_info->status);
++	/* Add page fault information (value captured at coredump creation) */
++	fault_info = &coredump->fault_info;
++	if (coredump->has_fault) {
++		drm_printf(&p, "\n[%s] Page fault observed\n",
++			   fault_info->vmhub ? "mmhub" : "gfxhub");
++		drm_printf(&p, "Faulty page starting at address: 0x%016llx\n", fault_info->addr);
++		drm_printf(&p, "Protection fault status register: 0x%x\n\n", fault_info->status);
++	} else {
++		drm_printf(&p, "\nNo VM page fault recorded since boot\n\n");
++	}
+ 
+ 	/* dump the ip state for each ip */
+ 	drm_printf(&p, "IP Dump\n");
+@@ -291,25 +295,24 @@ amdgpu_devcoredump_read(char *buffer, loff_t offset, size_t count,
+ 	}
+ 
+ 	/* Add ring buffer information */
+-	drm_printf(&p, "Ring buffer information\n");
+-	for (int i = 0; i < coredump->adev->num_rings; i++) {
+-		int j = 0;
+-		struct amdgpu_ring *ring = coredump->adev->rings[i];
++	drm_printf(&p, "Ring buffer information (snapshot taken at coredump creation)\n");
++	for (unsigned int i = 0; i < coredump->num_ring_snaps; i++) {
++		struct amdgpu_coredump_ring_snap *rs = &coredump->ring_snaps[i];
++		u32 j;
+ 
+-		drm_printf(&p, "ring name: %s\n", ring->name);
++		drm_printf(&p, "ring name: %s\n", rs->name);
+ 		drm_printf(&p, "Rptr: 0x%llx Wptr: 0x%llx RB mask: %x\n",
+-			   amdgpu_ring_get_rptr(ring),
+-			   amdgpu_ring_get_wptr(ring),
+-			   ring->buf_mask);
+-		drm_printf(&p, "Ring size in dwords: %d\n",
+-			   ring->ring_size / 4);
++			   rs->rptr, rs->wptr, rs->buf_mask);
++		drm_printf(&p, "Ring size in dwords: %d\n", rs->size_dw);
++		if (!rs->buf) {
++			drm_printf(&p, "Ring contents: UNAVAILABLE (snapshot allocation failed)\n");
++			continue;
++		}
+ 		drm_printf(&p, "Ring contents\n");
+ 		drm_printf(&p, "Offset \t Value\n");
+ 
+-		while (j < ring->ring_size) {
+-			drm_printf(&p, "0x%x \t 0x%x\n", j, ring->ring[j / 4]);
+-			j += 4;
+-		}
++		for (j = 0; j < rs->size_dw; j++)
++			drm_printf(&p, "0x%x \t 0x%x\n", j * 4, rs->buf[j]);
+ 	}
+ 
+ 	if (coredump->skip_vram_check)
+@@ -322,7 +325,43 @@ amdgpu_devcoredump_read(char *buffer, loff_t offset, size_t count,
+ 
+ static void amdgpu_devcoredump_free(void *data)
+ {
+-	kfree(data);
++	struct amdgpu_coredump_info *coredump = data;
++
++	for (unsigned int i = 0; i < coredump->num_ring_snaps; i++)
++		kvfree(coredump->ring_snaps[i].buf);
++	kfree(coredump->ring_snaps);
++	kfree(coredump);
++}
++
++/* Copy rings and VM fault state now, so the dump describes the hang. */
++static void amdgpu_coredump_snapshot(struct amdgpu_device *adev,
++				     struct amdgpu_coredump_info *coredump)
++{
++	struct amdgpu_vm_fault_info *fi = &adev->vm_manager.fault_info;
++
++	coredump->fault_info = *fi;
++	coredump->has_fault = fi->addr || fi->status;
++
++	coredump->ring_snaps = kcalloc(adev->num_rings,
++				       sizeof(*coredump->ring_snaps),
++				       GFP_NOWAIT);
++	if (!coredump->ring_snaps)
++		return;
++
++	for (int i = 0; i < adev->num_rings; i++) {
++		struct amdgpu_ring *ring = adev->rings[i];
++		struct amdgpu_coredump_ring_snap *rs = &coredump->ring_snaps[i];
++
++		strscpy(rs->name, ring->name, sizeof(rs->name));
++		rs->rptr = amdgpu_ring_get_rptr(ring);
++		rs->wptr = amdgpu_ring_get_wptr(ring);
++		rs->buf_mask = ring->buf_mask;
++		rs->size_dw = ring->ring_size / 4;
++		rs->buf = kvmalloc(ring->ring_size, GFP_NOWAIT | __GFP_NOWARN);
++		if (rs->buf)
++			memcpy(rs->buf, ring->ring, ring->ring_size);
++		coredump->num_ring_snaps = i + 1;
++	}
+ }
+ 
+ void amdgpu_coredump(struct amdgpu_device *adev, bool skip_vram_check,
+@@ -356,6 +395,8 @@ void amdgpu_coredump(struct amdgpu_device *adev, bool skip_vram_check,
+ 
+ 	coredump->adev = adev;
+ 
++	amdgpu_coredump_snapshot(adev, coredump);
++
+ 	ktime_get_ts64(&coredump->reset_time);
+ 
+ 	dev_coredumpm(dev->dev, THIS_MODULE, coredump, 0, GFP_NOWAIT,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_dev_coredump.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_dev_coredump.h
+index ef9772c6b..04b0c81ac 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_dev_coredump.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_dev_coredump.h
+@@ -31,6 +31,19 @@
+ 
+ #define AMDGPU_COREDUMP_VERSION "1"
+ 
++/*
++ * Copy of one ring taken when the coredump is created (i.e. at job timeout),
++ * not when userspace reads /sys/class/drm/cardN/device/devcoredump/data.
++ */
++struct amdgpu_coredump_ring_snap {
++	char				name[16];
++	u64				rptr;
++	u64				wptr;
++	u32				buf_mask;
++	u32				size_dw;
++	u32				*buf;	/* NULL: allocation failed */
++};
++
+ struct amdgpu_coredump_info {
+ 	struct amdgpu_device            *adev;
+ 	struct amdgpu_task_info         reset_task_info;
+@@ -38,6 +51,12 @@ struct amdgpu_coredump_info {
+ 	bool                            skip_vram_check;
+ 	bool                            reset_vram_lost;
+ 	struct amdgpu_ring              *ring;
++
++	/* state captured at coredump creation time */
++	struct amdgpu_vm_fault_info	fault_info;
++	bool				has_fault;
++	unsigned int			num_ring_snaps;
++	struct amdgpu_coredump_ring_snap *ring_snaps;
+ };
+ #endif
+ 
